@@ -290,6 +290,24 @@ class _StreamState:
     current_thought_length: int = 0
     current_thought_signature: str | None = None
 
+    current_native_step: dict[str, Any] | None = None
+
+
+def _merge_native_step_delta(
+    step_data: dict[str, Any], delta: interactions.StepDeltaData
+) -> None:
+    """Merge a step delta payload into an accumulated native step dict."""
+    delta_data = delta.model_dump(exclude_none=True)
+    delta_data.pop("type", None)
+    for key, value in delta_data.items():
+        existing = step_data.get(key)
+        if isinstance(existing, list) and isinstance(value, list):
+            existing.extend(value)
+        elif isinstance(existing, dict) and isinstance(value, dict):
+            existing.update(value)
+        else:
+            step_data[key] = value
+
 
 def _flush_active_thought(state: _StreamState) -> None:
     """Flush active thought part to part_details if any."""
@@ -314,6 +332,8 @@ def _handle_step_start(step: interactions.Step, state: _StreamState) -> None:
     _flush_active_thought(state)
 
     match step:
+        case interactions.ModelOutputStep():
+            pass
         case interactions.FunctionCallStep(id=call_id, name=name, arguments=args):
             state.current_tool_id = call_id
             state.current_tool_name = name
@@ -336,6 +356,8 @@ def _handle_step_start(step: interactions.Step, state: _StreamState) -> None:
             state.current_thought_start = state.thinking_content_index
             state.current_thought_length = 0
             state.current_thought_signature = sig or None
+        case _:
+            state.current_native_step = step.model_dump(exclude_none=True)
 
 
 def _handle_step_delta(
@@ -375,6 +397,10 @@ def _handle_step_delta(
 
         case interactions.ArgumentsDelta(arguments=args) if args:
             state.current_tool_args_str += args
+
+        case _:
+            if state.current_native_step is not None:
+                _merge_native_step_delta(state.current_native_step, delta)
 
     return None
 
@@ -430,6 +456,17 @@ def _handle_step_stop(
         state.current_search_signature = None
         state.tool_call_index += 1
         return search_delta
+
+    if state.current_native_step is not None:
+        state.part_details.append(
+            PartDetails(
+                part_type="native_step",
+                index=state.tool_call_index,
+                length=0,
+                native_step=state.current_native_step,
+            )
+        )
+        state.current_native_step = None
 
     return None
 

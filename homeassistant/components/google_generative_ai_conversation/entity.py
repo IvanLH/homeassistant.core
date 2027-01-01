@@ -446,7 +446,9 @@ def _create_google_tool_response_content(
 class PartDetails:
     """Additional data for a content part."""
 
-    part_type: Literal["text", "thought", "function_call", "google_search_call"]
+    part_type: Literal[
+        "text", "thought", "function_call", "google_search_call", "native_step"
+    ]
     """The part type for which this data is relevant for."""
 
     index: int
@@ -457,6 +459,9 @@ class PartDetails:
 
     thought_signature: str | None = None
     """Base64 encoded thought signature, if available."""
+
+    native_step: dict[str, Any] | None = None
+    """Serialized non-HA interaction step, if available."""
 
 
 @dataclass(slots=True)

@@ -950,6 +950,17 @@ async def test_transform_interactions_stream_gemini_3_flash_google_search(
                 thought_signature=search_sig,
             ),
             PartDetails(
+                part_type="native_step",
+                index=1,
+                length=0,
+                native_step={
+                    "type": "google_search_result",
+                    "call_id": "call_491782",
+                    "result": [{"search_suggestions": "..."}],
+                    "signature": "res_sig_abc",
+                },
+            ),
+            PartDetails(
                 part_type="thought",
                 index=0,
                 length=0,
@@ -1085,6 +1096,101 @@ async def test_transform_interactions_stream_multi_search_and_thought(
                 index=1,
                 length=0,
                 thought_signature=sig_s2,
+            ),
+        ]
+    )
+
+
+async def test_transform_interactions_stream_native_step_url_context(
+    hass: HomeAssistant,
+) -> None:
+    """Test capturing non-HA URL context call and result steps as native_step."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            step=interactions.URLContextCallStep(
+                id="url_1",
+                arguments=interactions.URLContextCallArguments(urls=None),
+            ),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.URLContextCallDelta(
+                arguments=interactions.URLContextCallArguments(
+                    urls=["https://example.com"]
+                ),
+                signature="url_call_sig",
+            ),
+        ),
+        interactions.StepStop(index=0),
+        interactions.StepStart(
+            index=1,
+            step=interactions.URLContextResultStep(
+                call_id="url_1",
+                result=[],
+            ),
+        ),
+        interactions.StepDelta(
+            index=1,
+            delta=interactions.URLContextResultDelta(
+                result=[
+                    interactions.URLContextResult(
+                        url="https://example.com",
+                        status="success",
+                    )
+                ],
+                signature="url_res_sig",
+            ),
+        ),
+        interactions.StepStop(index=1),
+        interactions.StepStart(
+            index=2,
+            step=interactions.ModelOutputStep(),
+        ),
+        interactions.StepDelta(
+            index=2,
+            delta=interactions.TextDelta(text="Summary ready."),
+        ),
+        interactions.StepStop(index=2),
+    ]
+
+    contents = [
+        c
+        async for c in chat_log.async_add_delta_content_stream(
+            "test_agent",
+            transform_interactions_stream(chat_log, _async_iter_events(events)),
+        )
+    ]
+
+    assistant_content = next(
+        c for c in contents if isinstance(c, conversation.AssistantContent)
+    )
+    assert assistant_content.content == "Summary ready."
+    assert assistant_content.native == ContentDetails(
+        part_details=[
+            PartDetails(
+                part_type="native_step",
+                index=0,
+                length=0,
+                native_step={
+                    "type": "url_context_call",
+                    "id": "url_1",
+                    "arguments": {"urls": ["https://example.com"]},
+                    "signature": "url_call_sig",
+                },
+            ),
+            PartDetails(
+                part_type="native_step",
+                index=0,
+                length=0,
+                native_step={
+                    "type": "url_context_result",
+                    "call_id": "url_1",
+                    "result": [{"url": "https://example.com", "status": "success"}],
+                    "signature": "url_res_sig",
+                },
             ),
         ]
     )
