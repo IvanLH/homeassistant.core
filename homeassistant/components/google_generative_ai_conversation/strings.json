@@ -232,6 +232,9 @@
     "decision_blocked": {
       "message": "Decision request was blocked: {reason}."
     },
+    "entity_not_found": {
+      "message": "Entity {entity_id} was not found."
+    },
     "file_not_allowed": {
       "message": "Access to file {filename} is not allowed."
     },
@@ -240,6 +243,9 @@
     },
     "invalid_decision_questions": {
       "message": "At least one decision question must be provided."
+    },
+    "invalid_entity_part": {
+      "message": "Entity {entity_id} does not support input part \"{part}\"."
     }
   },
   "selector": {
@@ -264,6 +270,10 @@
         "decision_model": {
           "description": "The Gemini Decisions model to use.",
           "name": "Decision model"
+        },
+        "entities": {
+          "description": "Optional entities to include as input. Each item can be an entity ID string or a mapping with entity_id, include (state, attributes, last_changed, last_updated, image), and optional attributes filter.",
+          "name": "Entities"
         },
         "filename": {
           "description": "Optional path(s) to local files (images, audio, video, documents) to include as input.",

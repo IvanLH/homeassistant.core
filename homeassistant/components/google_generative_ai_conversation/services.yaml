@@ -36,3 +36,15 @@ decide:
       selector:
         text:
           multiple: true
+    entities:
+      required: false
+      example: |
+        - camera.front_porch
+        - entity_id: light.porch
+          include:
+            - state
+            - last_changed
+          attributes:
+            - brightness
+      selector:
+        object:

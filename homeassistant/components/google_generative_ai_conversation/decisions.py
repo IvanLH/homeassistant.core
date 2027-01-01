@@ -1,6 +1,7 @@
 """Decisions API support for the Google Generative AI Conversation integration."""
 
 from collections.abc import Mapping, Sequence
+import json
 import mimetypes
 from pathlib import Path
 from typing import Any, cast
@@ -10,16 +11,34 @@ from google.genai._gaos.errors import GenAiError
 from google.genai._interactions_errors import APIError as InteractionsAPIError
 from google.genai.errors import APIError
 
-from homeassistant.core import HomeAssistant
+from homeassistant.components import camera, image
+from homeassistant.core import HomeAssistant, split_entity_id
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from .const import DOMAIN
-from .interactions import _read_and_format_attachment
+from .interactions import _read_and_format_attachment, format_image_content
 
 MIN_CHOICES = 2
 MAX_CHOICES = 255
 MIN_SCORE_LEVELS = 2
 MAX_SCORE_LEVELS = 255
+
+ENTITY_INCLUDE_PARTS = (
+    "state",
+    "attributes",
+    "last_changed",
+    "last_updated",
+    "image",
+)
+_NOISY_ATTRIBUTES = frozenset(
+    {
+        "access_token",
+        "entity_picture",
+        "entity_picture_local",
+        "icon",
+        "supported_features",
+    }
+)
 
 
 def _format_noul_question(
@@ -217,6 +236,92 @@ def _read_and_format_attachments(
     return parts
 
 
+async def _format_single_entity_parts(
+    hass: HomeAssistant,
+    entity_spec: str | Mapping[str, Any],
+) -> list[decisions.DecisionInputContent]:
+    """Serialize one entity specification into Decisions API input parts."""
+    if isinstance(entity_spec, str):
+        entity_id = entity_spec
+        domain = split_entity_id(entity_id)[0]
+        include: set[str] = {"image"} if domain in ("camera", "image") else {"state"}
+        attr_filter: list[str] | None = None
+    else:
+        entity_id = entity_spec["entity_id"]
+        domain = split_entity_id(entity_id)[0]
+        attr_filter = entity_spec.get("attributes")
+        raw_include = entity_spec.get("include")
+        if raw_include is not None:
+            include = set(raw_include)
+        elif attr_filter is not None:
+            include = {"attributes"}
+        else:
+            include = {"image"} if domain in ("camera", "image") else {"state"}
+        if attr_filter is not None:
+            include.add("attributes")
+
+    state = hass.states.get(entity_id)
+    if state is None:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="entity_not_found",
+            translation_placeholders={"entity_id": entity_id},
+        )
+
+    parts: list[decisions.DecisionInputContent] = []
+    if "image" in include:
+        img: camera.Image | image.Image
+        if domain == "camera":
+            img = await camera.async_get_image(hass, entity_id)
+        elif domain == "image":
+            img = await image.async_get_image(hass, entity_id)
+        else:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_entity_part",
+                translation_placeholders={
+                    "entity_id": entity_id,
+                    "part": "image",
+                },
+            )
+        parts.append(
+            cast(
+                decisions.DecisionInputContent,
+                format_image_content(data=img.content, mime_type=img.content_type),
+            )
+        )
+
+    text_parts = include - {"image"}
+    if text_parts:
+        payload: dict[str, Any] = {"entity_id": entity_id}
+        if (friendly_name := state.attributes.get("friendly_name")) is not None:
+            payload["name"] = friendly_name
+        if "state" in text_parts:
+            payload["state"] = state.state
+            if (unit := state.attributes.get("unit_of_measurement")) is not None:
+                payload["unit"] = unit
+        if "last_changed" in text_parts:
+            payload["last_changed"] = state.last_changed.isoformat()
+        if "last_updated" in text_parts:
+            payload["last_updated"] = state.last_updated.isoformat()
+        if "attributes" in text_parts:
+            if attr_filter is not None:
+                payload["attributes"] = {
+                    key: state.attributes[key]
+                    for key in attr_filter
+                    if key in state.attributes
+                }
+            else:
+                payload["attributes"] = {
+                    key: value
+                    for key, value in state.attributes.items()
+                    if key not in _NOISY_ATTRIBUTES
+                }
+        parts.append(interactions.TextContent(text=json.dumps(payload, default=str)))
+
+    return parts
+
+
 async def async_decide(
     hass: HomeAssistant,
     client: Client,
@@ -225,22 +330,30 @@ async def async_decide(
     input_text: str,
     questions: Mapping[str, Any],
     filenames: Sequence[str] | None = None,
+    entities: Sequence[str | Mapping[str, Any]] | None = None,
 ) -> decisions.CreateDecisionResponse:
-    """Call the Gemini Decisions API with optional local attachments."""
+    """Call the Gemini Decisions API with optional local files and entity inputs."""
     formatted_questions = format_decision_questions(questions)
 
     input_payload: str | list[decisions.DecisionInputContent]
-    if filenames:
-        for filename in filenames:
-            if not hass.config.is_allowed_path(filename):
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN,
-                    translation_key="file_not_allowed",
-                    translation_placeholders={"filename": filename},
+    if filenames or entities:
+        parts: list[decisions.DecisionInputContent] = []
+        if filenames:
+            for filename in filenames:
+                if not hass.config.is_allowed_path(filename):
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="file_not_allowed",
+                        translation_placeholders={"filename": filename},
+                    )
+            parts.extend(
+                await hass.async_add_executor_job(
+                    _read_and_format_attachments, filenames
                 )
-        parts = await hass.async_add_executor_job(
-            _read_and_format_attachments, filenames
-        )
+            )
+        if entities:
+            for entity_spec in entities:
+                parts.extend(await _format_single_entity_parts(hass, entity_spec))
         if input_text:
             parts.append(interactions.TextContent(text=input_text))
         input_payload = parts

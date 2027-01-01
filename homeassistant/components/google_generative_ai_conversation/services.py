@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import probatio
 
-from homeassistant.const import CONF_FILENAME
+from homeassistant.const import CONF_ENTITY_ID, CONF_FILENAME
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -20,14 +20,34 @@ from .const import (
     RECOMMENDED_DECISION_MODEL,
     SERVICE_DECIDE,
 )
-from .decisions import async_decide, format_decision_response
+from .decisions import ENTITY_INCLUDE_PARTS, async_decide, format_decision_response
 
 if TYPE_CHECKING:
     from . import GoogleGenerativeAIConfigEntry
 
+CONF_ATTRIBUTES = "attributes"
 CONF_CONFIG_ENTRY = "config_entry"
+CONF_ENTITIES = "entities"
+CONF_INCLUDE = "include"
 CONF_INPUT = "input"
 CONF_QUESTIONS = "questions"
+
+ENTITY_INPUT_SCHEMA = probatio.Any(
+    cv.entity_id,
+    probatio.Schema(
+        {
+            probatio.Required(CONF_ENTITY_ID): cv.entity_id,
+            probatio.Optional(CONF_INCLUDE): probatio.All(
+                probatio.EnsureList(),
+                [probatio.In(ENTITY_INCLUDE_PARTS)],
+            ),
+            probatio.Optional(CONF_ATTRIBUTES): probatio.All(
+                probatio.EnsureList(),
+                [cv.string],
+            ),
+        }
+    ),
+)
 
 DECIDE_SERVICE_SCHEMA = probatio.Schema(
     {
@@ -39,6 +59,9 @@ DECIDE_SERVICE_SCHEMA = probatio.Schema(
         ): cv.string,
         probatio.Optional(CONF_FILENAME): probatio.All(
             probatio.EnsureList(), [cv.string]
+        ),
+        probatio.Optional(CONF_ENTITIES): probatio.All(
+            probatio.EnsureList(), [ENTITY_INPUT_SCHEMA]
         ),
     }
 )
@@ -60,6 +83,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             input_text=call.data[CONF_INPUT],
             questions=call.data[CONF_QUESTIONS],
             filenames=call.data.get(CONF_FILENAME),
+            entities=call.data.get(CONF_ENTITIES),
         )
         return format_decision_response(response)
 

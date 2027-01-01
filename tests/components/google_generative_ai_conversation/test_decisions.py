@@ -338,3 +338,177 @@ async def test_async_decide_api_errors(
             input_text="Input",
             questions={"q": {"type": "noul", "instructions": "Test?"}},
         )
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_decide_service_with_entities(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test decide service serializes entity state, filtered attrs, and camera image."""
+    hass.states.async_set(
+        "sensor.porch_temp",
+        "72.5",
+        {"friendly_name": "Porch Temp", "unit_of_measurement": "°F"},
+    )
+    hass.states.async_set(
+        "light.porch",
+        "on",
+        {
+            "friendly_name": "Porch Light",
+            "brightness": 200,
+            "color_temp_kelvin": 2700,
+            "icon": "mdi:lightbulb",
+        },
+    )
+    hass.states.async_set("camera.front_porch", "streaming")
+
+    mock_image = type(
+        "_Img", (), {"content": b"\xff\xd8\xff\xe0cam", "content_type": "image/jpeg"}
+    )()
+    mock_create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={"ok": decisions.NoulAnswer(type="noul", noul=0.9, confidence=0.95)}
+        )
+    )
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    with patch(
+        "homeassistant.components.google_generative_ai_conversation.decisions.camera.async_get_image",
+        return_value=mock_image,
+    ) as mock_get_image:
+        result = await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DECIDE,
+            {
+                "config_entry": mock_config_entry.entry_id,
+                "input": "Check the porch.",
+                "entities": [
+                    "sensor.porch_temp",
+                    {
+                        "entity_id": "light.porch",
+                        "include": ["state", "last_changed"],
+                        "attributes": ["brightness"],
+                    },
+                    "camera.front_porch",
+                ],
+                "questions": {
+                    "ok": {"type": "noul", "instructions": "All good?"},
+                },
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+    assert result is not None
+    mock_get_image.assert_awaited_once_with(hass, "camera.front_porch")
+    sent_input = mock_create.call_args.kwargs["input"]
+    assert isinstance(sent_input, list)
+    assert isinstance(sent_input[0], interactions.TextContent)
+    assert '"sensor.porch_temp"' in sent_input[0].text
+    assert '"state": "72.5"' in sent_input[0].text
+    assert '"unit": "\\u00b0F"' in sent_input[0].text
+    assert isinstance(sent_input[1], interactions.TextContent)
+    assert '"brightness": 200' in sent_input[1].text
+    assert "color_temp_kelvin" not in sent_input[1].text
+    assert "last_changed" in sent_input[1].text
+    assert isinstance(sent_input[2], interactions.ImageContent)
+    assert isinstance(sent_input[3], interactions.TextContent)
+    assert sent_input[3].text == "Check the porch."
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_async_decide_entity_attributes_default_filter(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test include=['attributes'] excludes noisy attributes by default."""
+    hass.states.async_set(
+        "switch.lamp",
+        "on",
+        {
+            "friendly_name": "Lamp",
+            "mode": "auto",
+            "icon": "mdi:lamp",
+            "entity_picture": "/secret.png",
+            "access_token": "tok",
+        },
+    )
+    mock_create = AsyncMock(return_value=decisions.CreateDecisionResponse(answers={}))
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    await async_decide(
+        hass,
+        mock_config_entry.runtime_data,
+        model=RECOMMENDED_DECISION_MODEL,
+        input_text="Check lamp.",
+        questions={"q": {"type": "noul", "instructions": "On?"}},
+        entities=[{"entity_id": "switch.lamp", "include": ["attributes"]}],
+    )
+
+    sent_input = mock_create.call_args.kwargs["input"]
+    text = sent_input[0].text
+    assert '"mode": "auto"' in text
+    assert "access_token" not in text
+    assert "entity_picture" not in text
+    assert '"icon"' not in text
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_async_decide_image_entity(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test image.* entity fetches bytes via image.async_get_image."""
+    hass.states.async_set("image.doorbell_snapshot", "2027-01-01T00:00:00+00:00")
+    mock_img = type(
+        "_Img", (), {"content": b"\x89PNGfake", "content_type": "image/png"}
+    )()
+    mock_create = AsyncMock(return_value=decisions.CreateDecisionResponse(answers={}))
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    with patch(
+        "homeassistant.components.google_generative_ai_conversation.decisions.image.async_get_image",
+        return_value=mock_img,
+    ) as mock_get_image:
+        await async_decide(
+            hass,
+            mock_config_entry.runtime_data,
+            model=RECOMMENDED_DECISION_MODEL,
+            input_text="Inspect.",
+            questions={"q": {"type": "noul", "instructions": "Person?"}},
+            entities=["image.doorbell_snapshot"],
+        )
+
+    mock_get_image.assert_awaited_once_with(hass, "image.doorbell_snapshot")
+    assert isinstance(
+        mock_create.call_args.kwargs["input"][0], interactions.ImageContent
+    )
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_async_decide_entity_errors(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test missing entity and unsupported image part raise errors."""
+    with pytest.raises(HomeAssistantError, match="not found"):
+        await async_decide(
+            hass,
+            mock_config_entry.runtime_data,
+            model=RECOMMENDED_DECISION_MODEL,
+            input_text="Test",
+            questions={"q": {"type": "noul", "instructions": "Test?"}},
+            entities=["sensor.does_not_exist"],
+        )
+
+    hass.states.async_set("sensor.temp", "70")
+    with pytest.raises(ServiceValidationError, match="does not support"):
+        await async_decide(
+            hass,
+            mock_config_entry.runtime_data,
+            model=RECOMMENDED_DECISION_MODEL,
+            input_text="Test",
+            questions={"q": {"type": "noul", "instructions": "Test?"}},
+            entities=[{"entity_id": "sensor.temp", "include": ["image"]}],
+        )
