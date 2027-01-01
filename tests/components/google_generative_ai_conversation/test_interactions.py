@@ -1,12 +1,13 @@
 """Tests for the Interactions API helpers in Google Generative AI Conversation."""
 
 from typing import override
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from google.genai import interactions
 import probatio
 import pytest
 
+from homeassistant.components import conversation
 from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_CHAT_MODEL,
     CONF_DANGEROUS_BLOCK_THRESHOLD,
@@ -635,3 +636,455 @@ async def test_transform_interactions_stream_errors(
             chat_log, _async_iter_events([event])
         ):
             pass
+
+
+async def test_transform_interactions_stream_step_delta_metadata_usage() -> None:
+    """Test extracting total_usage from StepDelta metadata."""
+    chat_log = MagicMock()
+    reported_usage: list[TokenUsage] = []
+
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            step=interactions.ModelOutputStep(),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.TextDelta(text="Hello, "),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.TextDelta(text="world!"),
+            metadata=interactions.StepDeltaMetadata(
+                total_usage=interactions.Usage(
+                    total_input_tokens=10,
+                    total_cached_tokens=0,
+                    total_output_tokens=5,
+                )
+            ),
+        ),
+        interactions.StepStop(index=0),
+        interactions.InteractionCompletedEvent(
+            interaction=interactions.InteractionSseEventInteraction(
+                id="int_1",
+                status="completed",
+                created="",
+                model="gemini-2.5-flash",
+                object="interaction",
+                updated="",
+            ),
+        ),
+    ]
+
+    deltas = [
+        delta
+        async for delta in transform_interactions_stream(
+            chat_log, _async_iter_events(events), reported_usage.append
+        )
+    ]
+
+    assert deltas == [
+        {"role": "assistant"},
+        {"content": "Hello, "},
+        {"content": "world!"},
+    ]
+    chat_log.async_trace.assert_called_with(
+        {
+            "stats": {
+                "input_tokens": 10,
+                "cached_input_tokens": 0,
+                "output_tokens": 5,
+            }
+        }
+    )
+    assert reported_usage == [
+        TokenUsage(input_tokens=10, cached_input_tokens=0, output_tokens=5)
+    ]
+
+
+async def test_transform_interactions_stream_thought_summary_nested_content() -> None:
+    """Test streaming thought summary with nested content text."""
+    chat_log = MagicMock()
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            step=interactions.ThoughtStep(),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.ThoughtSummaryDelta(
+                content=interactions.TextContent(text="Summarized reasoning"),
+            ),
+        ),
+        interactions.StepStop(index=0),
+    ]
+
+    deltas = [
+        delta
+        async for delta in transform_interactions_stream(
+            chat_log, _async_iter_events(events)
+        )
+    ]
+
+    assert deltas == [
+        {"role": "assistant"},
+        {"thinking_content": "Summarized reasoning"},
+    ]
+
+
+async def test_transform_interactions_stream_gemini_3_flash_userland_tool(
+    hass: HomeAssistant,
+) -> None:
+    """Test replaying recorded gemini-3.8-flash userland tool stream."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="What is the weather in Paris?")
+    )
+
+    thought_sig = "thought_sig_weather_123"
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.InteractionCreatedEvent(
+            interaction=interactions.InteractionSseEventInteraction(
+                id="",
+                status="in_progress",
+                model="gemini-3.8-flash",
+                object="interaction",
+            )
+        ),
+        interactions.InteractionStatusUpdate(
+            interaction_id="",
+            status="in_progress",
+        ),
+        interactions.StepStart(
+            index=0,
+            step=interactions.ThoughtStep(),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.ThoughtSignatureDelta(signature=thought_sig),
+        ),
+        interactions.StepStop(index=0),
+        interactions.StepStart(
+            index=1,
+            step=interactions.FunctionCallStep(
+                arguments={},
+                id="call_647382",
+                name="get_weather",
+            ),
+        ),
+        interactions.StepDelta(
+            index=1,
+            delta=interactions.ArgumentsDelta(arguments='{"location":"Paris"}'),
+        ),
+        interactions.StepStop(index=1),
+        interactions.InteractionCompletedEvent(
+            interaction=interactions.InteractionSseEventInteraction(
+                id="",
+                status="requires_action",
+                model="gemini-3.8-flash",
+                object="interaction",
+            )
+        ),
+    ]
+
+    chat_log.llm_api = MagicMock()
+    chat_log.llm_api.async_call_tool = AsyncMock(
+        return_value=llm.ToolResult(data={"temperature": "18°C"})
+    )
+
+    contents = [
+        c
+        async for c in chat_log.async_add_delta_content_stream(
+            "test_agent",
+            transform_interactions_stream(chat_log, _async_iter_events(events)),
+        )
+    ]
+
+    assistant_content = next(
+        c for c in contents if isinstance(c, conversation.AssistantContent)
+    )
+    assert assistant_content.tool_calls == [
+        llm.ToolInput(
+            tool_name="get_weather",
+            tool_args={"location": "Paris"},
+            id="call_647382",
+        )
+    ]
+    assert assistant_content.native == ContentDetails(
+        part_details=[
+            PartDetails(
+                part_type="thought",
+                index=0,
+                length=0,
+                thought_signature=thought_sig,
+            )
+        ]
+    )
+
+
+async def test_transform_interactions_stream_gemini_3_flash_google_search(
+    hass: HomeAssistant,
+) -> None:
+    """Test replaying recorded gemini-3.8-flash Google Search stream."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="who won Super Bowl LX 2026?")
+    )
+
+    search_sig = "search_sig_superbowl_123"
+    thought_sig = "thought_sig_superbowl_456"
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.InteractionCreatedEvent(
+            interaction=interactions.InteractionSseEventInteraction(
+                id="",
+                status="in_progress",
+                model="gemini-3.8-flash",
+                object="interaction",
+            )
+        ),
+        interactions.InteractionStatusUpdate(
+            interaction_id="",
+            status="in_progress",
+        ),
+        interactions.StepStart(
+            index=0,
+            step=interactions.GoogleSearchCallStep(
+                arguments=interactions.GoogleSearchCallArguments(queries=None),
+                id="call_491782",
+                signature="",
+            ),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.GoogleSearchCallDelta(
+                arguments=interactions.GoogleSearchCallArguments(
+                    queries=[
+                        "Super Bowl LX 2026 winner",
+                        "Super Bowl LX date location",
+                    ]
+                ),
+                signature=search_sig,
+            ),
+        ),
+        interactions.StepStop(index=0),
+        interactions.StepStart(
+            index=1,
+            step=interactions.GoogleSearchResultStep(
+                call_id="call_491782",
+                result=[],
+                signature="",
+            ),
+        ),
+        interactions.StepDelta(
+            index=1,
+            delta=interactions.GoogleSearchResultDelta(
+                result=[interactions.GoogleSearchResult(search_suggestions="...")],
+                signature="res_sig_abc",
+            ),
+        ),
+        interactions.StepStop(index=1),
+        interactions.StepStart(
+            index=2,
+            step=interactions.ThoughtStep(),
+        ),
+        interactions.StepDelta(
+            index=2,
+            delta=interactions.ThoughtSignatureDelta(signature=thought_sig),
+        ),
+        interactions.StepStop(index=2),
+        interactions.StepStart(
+            index=3,
+            step=interactions.ModelOutputStep(),
+        ),
+        interactions.StepDelta(
+            index=3,
+            delta=interactions.TextDelta(
+                text="The **Seattle Seahawks** won Super Bowl LX on February 8, 2026."
+            ),
+        ),
+        interactions.StepStop(index=3),
+        interactions.InteractionCompletedEvent(
+            interaction=interactions.InteractionSseEventInteraction(
+                id="",
+                status="completed",
+                model="gemini-3.8-flash",
+                object="interaction",
+            )
+        ),
+    ]
+
+    contents = [
+        c
+        async for c in chat_log.async_add_delta_content_stream(
+            "test_agent",
+            transform_interactions_stream(chat_log, _async_iter_events(events)),
+        )
+    ]
+
+    assistant_content = next(
+        c for c in contents if isinstance(c, conversation.AssistantContent)
+    )
+    assert (
+        assistant_content.content
+        == "The **Seattle Seahawks** won Super Bowl LX on February 8, 2026."
+    )
+    assert assistant_content.tool_calls == [
+        llm.ToolInput(
+            tool_name="google_search",
+            tool_args={
+                "queries": [
+                    "Super Bowl LX 2026 winner",
+                    "Super Bowl LX date location",
+                ]
+            },
+            id="call_491782",
+            external=True,
+        )
+    ]
+    assert assistant_content.native == ContentDetails(
+        part_details=[
+            PartDetails(
+                part_type="google_search_call",
+                index=0,
+                length=0,
+                thought_signature=search_sig,
+            ),
+            PartDetails(
+                part_type="thought",
+                index=0,
+                length=0,
+                thought_signature=thought_sig,
+            ),
+        ]
+    )
+
+
+async def test_transform_interactions_stream_multi_search_and_thought(
+    hass: HomeAssistant,
+) -> None:
+    """Test streaming multiple Google Searches and thoughts in a single turn."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+
+    thought_1 = "First thought."
+    thought_2 = "Second thought."
+    sig_t1 = "sig_thought_1"
+    sig_t2 = "sig_thought_2"
+    sig_s1 = "sig_search_1"
+    sig_s2 = "sig_search_2"
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            step=interactions.ThoughtStep(),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.ThoughtSummaryDelta(
+                content=interactions.TextContent(text=thought_1),
+            ),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.ThoughtSignatureDelta(signature=sig_t1),
+        ),
+        interactions.StepStop(index=0),
+        interactions.StepStart(
+            index=1,
+            step=interactions.GoogleSearchCallStep(
+                id="search_1",
+                arguments=interactions.GoogleSearchCallArguments(queries=None),
+            ),
+        ),
+        interactions.StepDelta(
+            index=1,
+            delta=interactions.GoogleSearchCallDelta(
+                signature=sig_s1,
+                arguments=interactions.GoogleSearchCallArguments(queries=["query 1"]),
+            ),
+        ),
+        interactions.StepStop(index=1),
+        interactions.StepStart(
+            index=2,
+            step=interactions.ThoughtStep(),
+        ),
+        interactions.StepDelta(
+            index=2,
+            delta=interactions.ThoughtSummaryDelta(
+                content=interactions.TextContent(text=thought_2),
+            ),
+        ),
+        interactions.StepDelta(
+            index=2,
+            delta=interactions.ThoughtSignatureDelta(signature=sig_t2),
+        ),
+        interactions.StepStop(index=2),
+        interactions.StepStart(
+            index=3,
+            step=interactions.GoogleSearchCallStep(
+                id="search_2",
+                arguments=interactions.GoogleSearchCallArguments(queries=None),
+            ),
+        ),
+        interactions.StepDelta(
+            index=3,
+            delta=interactions.GoogleSearchCallDelta(
+                signature=sig_s2,
+                arguments=interactions.GoogleSearchCallArguments(queries=["query 2"]),
+            ),
+        ),
+        interactions.StepStop(index=3),
+        interactions.StepStart(
+            index=4,
+            step=interactions.ModelOutputStep(),
+        ),
+        interactions.StepDelta(
+            index=4,
+            delta=interactions.TextDelta(text="Final answer."),
+        ),
+        interactions.StepStop(index=4),
+    ]
+
+    contents = [
+        c
+        async for c in chat_log.async_add_delta_content_stream(
+            "test_agent",
+            transform_interactions_stream(chat_log, _async_iter_events(events)),
+        )
+    ]
+
+    assistant_content = next(
+        c for c in contents if isinstance(c, conversation.AssistantContent)
+    )
+    assert assistant_content.content == "Final answer."
+    assert assistant_content.thinking_content == f"{thought_1}{thought_2}"
+    assert assistant_content.tool_calls is not None
+    assert len(assistant_content.tool_calls) == 2
+    assert assistant_content.tool_calls[0].tool_args == {"queries": ["query 1"]}
+    assert assistant_content.tool_calls[1].tool_args == {"queries": ["query 2"]}
+    assert assistant_content.native == ContentDetails(
+        part_details=[
+            PartDetails(
+                part_type="thought",
+                index=0,
+                length=len(thought_1),
+                thought_signature=sig_t1,
+            ),
+            PartDetails(
+                part_type="google_search_call",
+                index=0,
+                length=0,
+                thought_signature=sig_s1,
+            ),
+            PartDetails(
+                part_type="thought",
+                index=len(thought_1),
+                length=len(thought_2),
+                thought_signature=sig_t2,
+            ),
+            PartDetails(
+                part_type="google_search_call",
+                index=1,
+                length=0,
+                thought_signature=sig_s2,
+            ),
+        ]
+    )
