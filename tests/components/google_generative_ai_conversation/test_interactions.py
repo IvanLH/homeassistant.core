@@ -1,6 +1,7 @@
 """Tests for the Interactions API helpers in Google Generative AI Conversation."""
 
 from typing import override
+from unittest.mock import MagicMock
 
 from google.genai import interactions
 import probatio
@@ -20,13 +21,20 @@ from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_TOP_P,
     RECOMMENDED_CHAT_MODEL,
 )
+from homeassistant.components.google_generative_ai_conversation.entity import (
+    ContentDetails,
+    PartDetails,
+    TokenUsage,
+)
 from homeassistant.components.google_generative_ai_conversation.interactions import (
     build_interaction_request,
     format_response_format,
     format_safety_settings,
     format_tools_for_interactions,
+    transform_interactions_stream,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 
 
@@ -332,3 +340,298 @@ def test_build_interaction_request_defaults_and_stream_false() -> None:
         default_max_tokens=1234,
     )
     assert req_override["generation_config"]["max_output_tokens"] == 999
+
+
+
+async def _async_iter_events(
+    events: list[interactions.InteractionSSEEvent],
+):
+    """Yield events as an async iterator."""
+    for event in events:
+        yield event
+
+
+async def test_transform_interactions_stream_text() -> None:
+    """Test streaming plain text deltas and usage reporting."""
+    chat_log = MagicMock()
+    reported_usage: list[TokenUsage] = []
+    usage = interactions.Usage(
+        total_input_tokens=10,
+        total_cached_tokens=2,
+        total_output_tokens=5,
+        total_thought_tokens=3,
+        total_tool_use_tokens=1,
+    )
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            event_type="step.start",
+            step=interactions.ModelOutputStep(type="model_output", content=[]),
+        ),
+        interactions.StepDelta(
+            index=0,
+            event_type="step.delta",
+            delta=interactions.TextDelta(type="text", text="Hello "),
+        ),
+        interactions.StepDelta(
+            index=0,
+            event_type="step.delta",
+            delta=interactions.TextDelta(type="text", text="world"),
+        ),
+        interactions.StepStop(
+            index=0,
+            event_type="step.stop",
+            usage=usage,
+        ),
+    ]
+
+    deltas = [
+        delta
+        async for delta in transform_interactions_stream(
+            chat_log, _async_iter_events(events), reported_usage.append
+        )
+    ]
+
+    assert deltas == [
+        {"role": "assistant"},
+        {"content": "Hello "},
+        {"content": "world"},
+    ]
+    chat_log.async_trace.assert_called_once_with(
+        {"stats": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 5}}
+    )
+    assert reported_usage == [
+        TokenUsage(
+            input_tokens=11,
+            cached_input_tokens=2,
+            output_tokens=5,
+            thought_tokens=3,
+        )
+    ]
+
+
+async def test_transform_interactions_stream_thinking_and_signature() -> None:
+    """Test streaming thought summaries and preserving thought signature."""
+    chat_log = MagicMock()
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            event_type="step.start",
+            step=interactions.ThoughtStep(type="thought"),
+        ),
+        interactions.StepDelta(
+            index=0,
+            event_type="step.delta",
+            delta=interactions.ThoughtSummaryDelta(
+                type="thought_summary",
+                content=interactions.TextContent(type="text", text="Thinking..."),
+            ),
+        ),
+        interactions.StepDelta(
+            index=0,
+            event_type="step.delta",
+            delta=interactions.ThoughtSignatureDelta(
+                type="thought_signature", signature="sig-123"
+            ),
+        ),
+        interactions.StepStop(index=0, event_type="step.stop"),
+        interactions.StepStart(
+            index=1,
+            event_type="step.start",
+            step=interactions.ModelOutputStep(type="model_output", content=[]),
+        ),
+        interactions.StepDelta(
+            index=1,
+            event_type="step.delta",
+            delta=interactions.TextDelta(type="text", text="Done"),
+        ),
+    ]
+
+    deltas = [
+        delta
+        async for delta in transform_interactions_stream(
+            chat_log, _async_iter_events(events)
+        )
+    ]
+
+    assert deltas == [
+        {"role": "assistant"},
+        {"thinking_content": "Thinking..."},
+        {"content": "Done"},
+        {
+            "native": ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="thought",
+                        index=0,
+                        length=11,
+                        thought_signature="sig-123",
+                    )
+                ]
+            )
+        },
+    ]
+
+
+async def test_transform_interactions_stream_tool_calls() -> None:
+    """Test streaming function call arguments and prepopulated tool args."""
+    chat_log = MagicMock()
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            event_type="step.start",
+            step=interactions.FunctionCallStep(
+                type="function_call", id="call_1", name="get_weather", arguments={}
+            ),
+        ),
+        interactions.StepDelta(
+            index=0,
+            event_type="step.delta",
+            delta=interactions.ArgumentsDelta(
+                type="arguments_delta", arguments='{"city": '
+            ),
+        ),
+        interactions.StepDelta(
+            index=0,
+            event_type="step.delta",
+            delta=interactions.ArgumentsDelta(
+                type="arguments_delta", arguments='"Paris"}'
+            ),
+        ),
+        interactions.StepStop(index=0, event_type="step.stop"),
+        interactions.StepStart(
+            index=1,
+            event_type="step.start",
+            step=interactions.FunctionCallStep(
+                type="function_call",
+                id="call_2",
+                name="get_time",
+                arguments={"tz": "UTC"},
+            ),
+        ),
+        interactions.StepStop(index=1, event_type="step.stop"),
+    ]
+
+    deltas = [
+        delta
+        async for delta in transform_interactions_stream(
+            chat_log, _async_iter_events(events)
+        )
+    ]
+
+    assert deltas == [
+        {"role": "assistant"},
+        {
+            "tool_calls": [
+                llm.ToolInput(
+                    tool_name="get_weather",
+                    tool_args={"city": "Paris"},
+                    id="call_1",
+                )
+            ]
+        },
+        {
+            "tool_calls": [
+                llm.ToolInput(
+                    tool_name="get_time",
+                    tool_args={"tz": "UTC"},
+                    id="call_2",
+                )
+            ]
+        },
+    ]
+
+
+async def test_transform_interactions_stream_google_search() -> None:
+    """Test Google Search call step emits external tool call and signature."""
+    chat_log = MagicMock()
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            event_type="step.start",
+            step=interactions.GoogleSearchCallStep(
+                type="google_search_call",
+                id="search_1",
+                signature="gs-sig",
+                arguments=interactions.GoogleSearchCallArguments(
+                    queries=["home assistant"]
+                ),
+            ),
+        ),
+        interactions.StepStop(index=0, event_type="step.stop"),
+    ]
+
+    deltas = [
+        delta
+        async for delta in transform_interactions_stream(
+            chat_log, _async_iter_events(events)
+        )
+    ]
+
+    assert deltas == [
+        {"role": "assistant"},
+        {
+            "tool_calls": [
+                llm.ToolInput(
+                    tool_name="google_search",
+                    tool_args={"queries": ["home assistant"]},
+                    id="search_1",
+                    external=True,
+                )
+            ]
+        },
+        {
+            "native": ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="google_search_call",
+                        index=0,
+                        length=0,
+                        thought_signature="gs-sig",
+                    )
+                ]
+            )
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("event", "match"),
+    [
+        pytest.param(
+            interactions.ErrorEvent(
+                event_type="error",
+                error=interactions.Error(message="quota exceeded"),
+            ),
+            "quota exceeded",
+            id="error_event",
+        ),
+        pytest.param(
+            interactions.InteractionStatusUpdate(
+                event_type="interaction.status_update",
+                interaction_id="i1",
+                status="failed",
+            ),
+            "Status: failed",
+            id="status_update_failed",
+        ),
+        pytest.param(
+            interactions.InteractionCompletedEvent(
+                event_type="interaction.completed",
+                interaction={"id": "i1", "status": "cancelled"},
+            ),
+            "Status: cancelled",
+            id="completed_cancelled",
+        ),
+    ],
+)
+async def test_transform_interactions_stream_errors(
+    event: interactions.InteractionSSEEvent, match: str
+) -> None:
+    """Test stream raises HomeAssistantError on error events and bad statuses."""
+    chat_log = MagicMock()
+    with pytest.raises(HomeAssistantError, match=match):
+        async for _ in transform_interactions_stream(
+            chat_log, _async_iter_events([event])
+        ):
+            pass
