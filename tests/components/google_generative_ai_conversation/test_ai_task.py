@@ -1,8 +1,10 @@
 """Test AI Task platform of Google Generative AI Conversation integration."""
 
+import base64
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from google.genai import interactions
 from google.genai.types import File, FileState, GenerateContentResponse
 import probatio
 import pytest
@@ -13,6 +15,7 @@ from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_CHAT_MODEL,
     CONF_RECOMMENDED,
     CONF_THINKING_LEVEL,
+    CONF_USE_INTERACTIONS_API,
     RECOMMENDED_IMAGE_MODEL,
 )
 from homeassistant.core import HomeAssistant
@@ -429,3 +432,158 @@ async def test_image_wire_parameters(
     ]
     assert config == {"responseModalities": ["TEXT", "IMAGE"]}
     assert result["mime_type"] == "image/png"
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_generate_data_interactions_api(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_chat_log: MockChatLog,  # noqa: F811
+) -> None:
+    """Test AI Task generate_data with structured JSON via Interactions API."""
+    subentry = next(
+        s
+        for s in mock_config_entry.subentries.values()
+        if s.subentry_type == "ai_task_data"
+    )
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={**subentry.data, CONF_USE_INTERACTIONS_API: True},
+    )
+    await hass.async_block_till_done()
+
+    async def _stream():
+        yield interactions.StepStart(index=0, step=interactions.ModelOutputStep())
+        yield interactions.StepDelta(
+            index=0, delta=interactions.TextDelta(text='{"color": "yellow"}')
+        )
+        yield interactions.StepStop(index=0)
+
+    with patch.object(
+        mock_config_entry.runtime_data.aio.interactions,
+        "create",
+        new=AsyncMock(return_value=_stream()),
+    ) as mock_create:
+        result = await ai_task.async_generate_data(
+            hass,
+            task_name="Test structured",
+            entity_id="ai_task.google_ai_task",
+            instructions="Color of a banana",
+            structure=probatio.Schema({probatio.Required("color"): str}),
+        )
+
+    assert result.data == {"color": "yellow"}
+    kwargs = mock_create.call_args.kwargs
+    assert kwargs["store"] is False
+    assert kwargs["stream"] is True
+    assert isinstance(kwargs["response_format"], interactions.TextResponseFormat)
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_generate_image_interactions_api(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test AI Task generate_image uses Interactions API with delivery=None."""
+    subentry = next(
+        s
+        for s in mock_config_entry.subentries.values()
+        if s.subentry_type == "ai_task_data"
+    )
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={
+            **subentry.data,
+            CONF_RECOMMENDED: False,
+            CONF_CHAT_MODEL: RECOMMENDED_IMAGE_MODEL,
+            CONF_USE_INTERACTIONS_API: True,
+        },
+    )
+    await hass.async_block_till_done()
+
+    image_bytes = b"fake_png_bytes"
+    fake_interaction = interactions.Interaction(
+        id="img_int_1",
+        model=RECOMMENDED_IMAGE_MODEL,
+        status="completed",
+        output_image=interactions.ImageContent(
+            data=base64.b64encode(image_bytes).decode("ascii"),
+            mime_type="image/png",
+        ),
+        usage=interactions.Usage(total_input_tokens=5, total_output_tokens=10),
+    )
+
+    with (
+        patch.object(
+            mock_config_entry.runtime_data.aio.interactions,
+            "create",
+            new=AsyncMock(return_value=fake_interaction),
+        ) as mock_create,
+        patch.object(
+            media_source.local_source.LocalSource,
+            "async_upload_media",
+            return_value="media-source://ai_task/image/test.png",
+        ),
+    ):
+        result = await ai_task.async_generate_image(
+            hass,
+            task_name="Test image",
+            entity_id="ai_task.google_ai_task",
+            instructions="Blue square",
+        )
+
+    assert result["mime_type"] == "image/png"
+    kwargs = mock_create.call_args.kwargs
+    assert kwargs["store"] is False
+    assert kwargs["stream"] is False
+    assert kwargs["response_format"] == interactions.ImageResponseFormat(
+        type="image", delivery=None
+    )
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_generate_image_interactions_api_missing_image(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test AI Task generate_image raises HomeAssistantError when no image returned."""
+    subentry = next(
+        s
+        for s in mock_config_entry.subentries.values()
+        if s.subentry_type == "ai_task_data"
+    )
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={
+            **subentry.data,
+            CONF_RECOMMENDED: False,
+            CONF_CHAT_MODEL: RECOMMENDED_IMAGE_MODEL,
+            CONF_USE_INTERACTIONS_API: True,
+        },
+    )
+    await hass.async_block_till_done()
+
+    fake_interaction = interactions.Interaction(
+        id="img_int_empty",
+        model=RECOMMENDED_IMAGE_MODEL,
+        status="completed",
+        output_text="No image",
+    )
+
+    with (
+        patch.object(
+            mock_config_entry.runtime_data.aio.interactions,
+            "create",
+            new=AsyncMock(return_value=fake_interaction),
+        ),
+        pytest.raises(HomeAssistantError, match="Response did not include image"),
+    ):
+        await ai_task.async_generate_image(
+            hass,
+            task_name="Test image",
+            entity_id="ai_task.google_ai_task",
+            instructions="Blue square",
+        )
