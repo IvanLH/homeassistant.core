@@ -135,7 +135,7 @@ def _check_text_expectations(
     if expected_args := expect.get("tool_args_contains"):
         if not any(
             all(
-                str(call.get(k, "")).lower() == str(v).lower()
+                str(v).lower() in str(call.get(k, "")).lower()
                 for k, v in expected_args.items()
             )
             for call in (tool_calls or [])
@@ -311,32 +311,41 @@ def _find_entity_id(hass: HomeAssistant, entry_id: str, platform: str) -> str:
     raise RuntimeError(f"No {platform} entity registered for entry {entry_id}")
 
 
-def _wav_to_pcm_stream(
+async def _wav_to_pcm_stream(
     wav_bytes: bytes, language: str
 ) -> tuple[stt.SpeechMetadata, AsyncIterator[bytes]]:
     """Resample WAV bytes to 16kHz mono 16-bit PCM for STT."""
-    proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            "pipe:0",
-            "-f",
-            "s16le",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "pipe:1",
-        ],
-        input=wav_bytes,
-        capture_output=True,
-        check=True,
-    )
+
+    def _run_ffmpeg() -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-f",
+                "s16le",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "pipe:1",
+            ],
+            input=wav_bytes,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+
+    try:
+        proc = await asyncio.to_thread(_run_ffmpeg)
+    except subprocess.CalledProcessError as err:
+        stderr = err.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg failed (rc={err.returncode}): {stderr}") from err
     frames = proc.stdout
     metadata = stt.SpeechMetadata(
         language=language,
@@ -425,6 +434,8 @@ async def _run_conversation(
             )
             conv_id = res.conversation_id
             reply = res.response.speech["plain"]["speech"]
+            if res.response.response_type.name == "ERROR":
+                raise AssertionError(f"Conversation returned error response: {reply!r}")
             replies.append(reply)
             if expect := turn.get("expect"):
                 _check_text_expectations(reply, expect, tool.calls if tool else None)
@@ -482,10 +493,13 @@ async def _run_ai_task_data(
             for key in json_keys:
                 if key not in result.data:
                     raise AssertionError(f"Missing key {key!r} in {result.data!r}")
-        for key, expected in expect.get("json_contains_ci", {}).items():
-            actual = str(result.data.get(key, "")).lower()
-            if str(expected).lower() not in actual:
-                raise AssertionError(f"Expected {expected!r} in {key}={actual!r}")
+        if json_contains := expect.get("json_contains_ci"):
+            if not isinstance(result.data, dict):
+                raise AssertionError(f"Expected dict, got {result.data!r}")
+            for key, expected in json_contains.items():
+                actual = str(result.data.get(key, "")).lower()
+                if str(expected).lower() not in actual:
+                    raise AssertionError(f"Expected {expected!r} in {key}={actual!r}")
         return f"data={result.data!r}"
 
     return await _with_hass(api_key, args, _run, ai_task_model=args.model)
@@ -501,6 +515,7 @@ async def _run_ai_task_image(
         chat_log.async_add_user_content(
             conversation.UserContent(content=scenario["prompt"])
         )
+        # Call directly because media_source is not bootstrapped in-process.
         result = await entity._async_generate_image(
             ai_task.GenImageTask(
                 name=scenario["name"],
@@ -549,7 +564,7 @@ async def _run_tts_and_stt(
         if len(audio_bytes) < expect.get("tts_min_bytes", 1):
             raise AssertionError(f"TTS audio too small: {len(audio_bytes)} bytes")
 
-        metadata, stream = _wav_to_pcm_stream(audio_bytes, language)
+        metadata, stream = await _wav_to_pcm_stream(audio_bytes, language)
         speech_result = await stt_entity.async_process_audio_stream(metadata, stream)
         if (
             speech_result.result != stt.SpeechResultState.SUCCESS
@@ -612,7 +627,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 async def _async_main(args: argparse.Namespace) -> int:
     scenarios = load_scenarios(args.scenarios_file)
-    by_name = {s["name"]: s for s in scenarios}
+    by_name: dict[str, dict[str, Any]] = {}
+    for scenario in scenarios:
+        name = scenario["name"]
+        if name in by_name:
+            sys.stderr.write(f"Duplicate scenario name: {name!r}\n")
+            return 2
+        by_name[name] = scenario
 
     if args.list:
         for scenario in scenarios:
@@ -622,19 +643,27 @@ async def _async_main(args: argparse.Namespace) -> int:
             )
         return 0
 
+    if args.scenario:
+        unknown = [name for name in args.scenario if name not in by_name]
+        if unknown:
+            sys.stderr.write(f"Unknown scenario(s): {', '.join(unknown)}\n")
+            return 2
+        selected = [by_name[name] for name in args.scenario]
+    elif args.all:
+        selected = scenarios
+    else:
+        selected = [s for s in scenarios if s.get("default", True)]
+
+    if not selected:
+        sys.stderr.write("No scenarios selected.\n")
+        return 2
+
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         sys.stderr.write(
             "GEMINI_API_KEY is not set. Export it in your environment to run live scenarios.\n"
         )
         return 2
-
-    if args.scenario:
-        selected = [by_name[name] for name in args.scenario]
-    elif args.all:
-        selected = scenarios
-    else:
-        selected = [s for s in scenarios if s.get("default", True)]
 
     results: list[ScenarioResult] = []
     for scenario in selected:

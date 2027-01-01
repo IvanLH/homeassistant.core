@@ -62,7 +62,7 @@
             "tool_args_contains": {
               "city": "Paris"
             },
-            "contains_any": ["19", "paris"]
+            "contains_any": ["19", "nineteen"]
           }
         },
         {
