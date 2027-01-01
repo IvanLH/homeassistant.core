@@ -15,9 +15,11 @@ from homeassistant.util.json import json_loads
 from .const import (
     CONF_CHAT_MODEL,
     CONF_RECOMMENDED,
+    CONF_USE_INTERACTIONS_API,
     LOGGER,
     RECOMMENDED_AI_TASK_MAX_TOKENS,
     RECOMMENDED_IMAGE_MODEL,
+    RECOMMENDED_USE_INTERACTIONS_API,
 )
 from .entity import (
     ERROR_GETTING_RESPONSE,
@@ -120,6 +122,69 @@ class GoogleGenerativeAITaskEntity(
             data=data,
         )
 
+    async def _async_generate_image_via_interactions(
+        self,
+        model: str,
+        user_message: conversation.UserContent,
+        chat_log: conversation.ChatLog,
+    ) -> ai_task.GenImageTaskResult:
+        """Handle a generate image task using the Interactions API."""
+        from google.genai import interactions  # noqa: PLC0415
+
+        from .interactions import (  # noqa: PLC0415
+            async_prepare_attachment_for_interactions,
+            build_interaction_request,
+            extract_output_image,
+            format_image_response_format,
+        )
+
+        input_parts: list[interactions.Content] = [
+            interactions.TextContent(text=user_message.content)
+        ]
+        if user_message.attachments:
+            input_parts.extend(
+                [
+                    await async_prepare_attachment_for_interactions(
+                        self.hass, attachment
+                    )
+                    for attachment in user_message.attachments
+                ]
+            )
+
+        request = build_interaction_request(
+            model=model,
+            input_content=input_parts,
+            options=self.subentry.data,
+            response_format=format_image_response_format(),
+            stream=False,
+        )
+        try:
+            interaction = await self._genai_client.aio.interactions.create(**request)
+        except (APIError, ValueError) as err:
+            raise HomeAssistantError(f"Error generating image: {err}") from err
+
+        if (usage := interaction.usage) is not None:
+            self._async_report_usage(TokenUsage.from_interaction_usage(usage))
+
+        try:
+            image_data, mime_type = extract_output_image(interaction)
+        except ValueError as err:
+            raise HomeAssistantError("Response did not include image") from err
+
+        chat_log.async_add_assistant_content_without_tools(
+            conversation.AssistantContent(
+                agent_id=self.entity_id,
+                content=interaction.output_text or "",
+            )
+        )
+
+        return ai_task.GenImageTaskResult(
+            image_data=image_data,
+            conversation_id=chat_log.conversation_id,
+            mime_type=mime_type,
+            model=model.partition("/")[-1],
+        )
+
     @override
     async def _async_generate_image(
         self,
@@ -132,6 +197,12 @@ class GoogleGenerativeAITaskEntity(
         assert isinstance(user_message, conversation.UserContent)
 
         model = self.subentry.data.get(CONF_CHAT_MODEL, RECOMMENDED_IMAGE_MODEL)
+        if self.subentry.data.get(
+            CONF_USE_INTERACTIONS_API, RECOMMENDED_USE_INTERACTIONS_API
+        ):
+            return await self._async_generate_image_via_interactions(
+                model, user_message, chat_log
+            )
         prompt_parts: list[PartUnionDict] = [user_message.content]
         if user_message.attachments:
             prompt_parts.extend(
