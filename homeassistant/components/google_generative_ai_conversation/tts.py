@@ -23,9 +23,11 @@ from . import GoogleGenerativeAIConfigEntry
 from .const import (
     CONF_CHAT_MODEL,
     CONF_TEMPERATURE,
+    CONF_USE_INTERACTIONS_API,
     LOGGER,
     RECOMMENDED_TEMPERATURE,
     RECOMMENDED_TTS_MODEL,
+    RECOMMENDED_USE_INTERACTIONS_API,
     VOICES,
 )
 from .entity import (
@@ -317,6 +319,13 @@ class GoogleGenerativeAITextToSpeechEntity(
     ) -> TtsAudioType:
         """Load tts audio file from the engine."""
         model = self.subentry.data.get(CONF_CHAT_MODEL, RECOMMENDED_TTS_MODEL)
+        if self.subentry.data.get(
+            CONF_USE_INTERACTIONS_API, RECOMMENDED_USE_INTERACTIONS_API
+        ):
+            return await self._async_get_tts_audio_via_interactions(
+                model, message, options
+            )
+
         config = types.GenerateContentConfig()
         if supports_custom_sampling(model):
             config.temperature = self.subentry.data.get(
@@ -375,6 +384,40 @@ class GoogleGenerativeAITextToSpeechEntity(
                 )
 
             data, mime_type = _extract_audio_parts(response)
+        except (APIError, ClientError, ValueError, TypeError) as exc:
+            # pylint: disable-next=home-assistant-log-and-raise
+            LOGGER.error("Error during TTS: %s", exc, exc_info=True)
+            raise HomeAssistantError(exc) from exc
+        if mime_type == "audio/wav":
+            return "wav", data
+        return "wav", convert_to_wav(data, mime_type)
+
+    async def _async_get_tts_audio_via_interactions(
+        self,
+        model: str,
+        message: str,
+        options: dict[str, Any],
+    ) -> TtsAudioType:
+        """Load TTS audio file using the Interactions API."""
+        from .interactions import (  # noqa: PLC0415
+            build_interaction_request,
+            extract_output_audio,
+            format_audio_response_format,
+        )
+
+        request = build_interaction_request(
+            model=model,
+            input_content=message,
+            options=self.subentry.data,
+            response_format=format_audio_response_format(mime_type="audio/wav"),
+            speech_config=[{"voice": options[TextToSpeechCommonOption.VOICE]}],
+            stream=False,
+        )
+        try:
+            interaction = await self._genai_client.aio.interactions.create(**request)
+            if (usage := interaction.usage) is not None:
+                self._async_report_usage(TokenUsage.from_interaction_usage(usage))
+            data, mime_type = extract_output_audio(interaction)
         except (APIError, ClientError, ValueError, TypeError) as exc:
             # pylint: disable-next=home-assistant-log-and-raise
             LOGGER.error("Error during TTS: %s", exc, exc_info=True)

@@ -1,5 +1,6 @@
 """Tests for the Google Generative AI Conversation TTS entity."""
 
+import base64
 from collections.abc import Generator
 from http import HTTPStatus
 from io import BytesIO
@@ -8,7 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import wave
 
-from google.genai import types
+from google.genai import interactions, types
 from google.genai.errors import APIError
 from google.genai.voices import Voice, VoiceListResponse
 import pytest
@@ -18,6 +19,7 @@ from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerat
 from homeassistant.components import tts
 from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_CHAT_MODEL,
+    CONF_USE_INTERACTIONS_API,
     DOMAIN,
     RECOMMENDED_TEMPERATURE,
 )
@@ -703,3 +705,129 @@ async def test_tts_list_voices(
         "voice_id": "es-es-narrator-1",
         "name": "Es-Es-Narrator-1 (female)",
     } in msg["result"]["voices"]
+
+
+async def test_tts_interactions_api_audio_and_usage(
+    hass: HomeAssistant,
+) -> None:
+    """Test TTS uses Interactions API with delivery=None and returns WAV bytes."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_API_KEY: "bla"},
+        version=2,
+        minor_version=5,
+        subentries_data=[
+            {
+                "data": {
+                    CONF_CHAT_MODEL: TEST_CHAT_MODEL,
+                    CONF_USE_INTERACTIONS_API: True,
+                },
+                "subentry_type": "tts",
+                "title": "Google AI TTS",
+                "unique_id": None,
+            }
+        ],
+    )
+    config_entry.add_to_hass(hass)
+
+    wav_bytes = b"RIFFfakewavbytes"
+    fake_interaction = interactions.Interaction(
+        id="tts_int_1",
+        model=TEST_CHAT_MODEL,
+        status="completed",
+        output_audio=interactions.AudioContent(
+            data=base64.b64encode(wav_bytes).decode("ascii"),
+            mime_type="audio/wav",
+        ),
+        usage=interactions.Usage(total_input_tokens=4, total_output_tokens=20),
+    )
+
+    with (
+        patch("google.genai.models.AsyncModels.get"),
+        patch(
+            "homeassistant.components.google_generative_ai_conversation.Client",
+            return_value=MagicMock(
+                aio=MagicMock(
+                    interactions=MagicMock(
+                        create=AsyncMock(return_value=fake_interaction)
+                    ),
+                    models=MagicMock(get=AsyncMock()),
+                    aclose=AsyncMock(),
+                )
+            ),
+        ) as mock_client,
+    ):
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+        entity = hass.data[tts.DOMAIN].get_entity("tts.google_ai_tts")
+        ext, data = await entity.async_get_tts_audio(
+            "Hello world", "en-US", dict(entity.default_options)
+        )
+
+    assert ext == "wav"
+    assert data == wav_bytes
+    create_mock = mock_client.return_value.aio.interactions.create
+    create_mock.assert_called_once()
+    kwargs = create_mock.call_args.kwargs
+    assert kwargs["store"] is False
+    assert kwargs["stream"] is False
+    assert kwargs["response_format"] == interactions.AudioResponseFormat(
+        type="audio", mime_type="audio/wav", delivery=None
+    )
+
+
+async def test_tts_interactions_api_missing_audio_error(
+    hass: HomeAssistant,
+) -> None:
+    """Test TTS raises HomeAssistantError when Interactions API returns no audio."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_API_KEY: "bla"},
+        version=2,
+        minor_version=5,
+        subentries_data=[
+            {
+                "data": {
+                    CONF_CHAT_MODEL: TEST_CHAT_MODEL,
+                    CONF_USE_INTERACTIONS_API: True,
+                },
+                "subentry_type": "tts",
+                "title": "Google AI TTS",
+                "unique_id": None,
+            }
+        ],
+    )
+    config_entry.add_to_hass(hass)
+
+    fake_interaction = interactions.Interaction(
+        id="tts_int_empty",
+        model=TEST_CHAT_MODEL,
+        status="completed",
+        output_text="no audio",
+    )
+
+    with (
+        patch(
+            "homeassistant.components.google_generative_ai_conversation.Client",
+            return_value=MagicMock(
+                aio=MagicMock(
+                    interactions=MagicMock(
+                        create=AsyncMock(return_value=fake_interaction)
+                    ),
+                    models=MagicMock(get=AsyncMock()),
+                    aclose=AsyncMock(),
+                )
+            ),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+        entity = hass.data[tts.DOMAIN].get_entity("tts.google_ai_tts")
+        with pytest.raises(
+            HomeAssistantError, match="Interaction did not contain output audio"
+        ):
+            await entity.async_get_tts_audio(
+                "Hello world", "en-US", dict(entity.default_options)
+            )
