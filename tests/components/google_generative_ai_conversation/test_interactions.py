@@ -29,6 +29,7 @@ from homeassistant.components.google_generative_ai_conversation.entity import (
 )
 from homeassistant.components.google_generative_ai_conversation.interactions import (
     build_interaction_request,
+    convert_chat_log_to_interactions_steps,
     format_response_format,
     format_safety_settings,
     format_tools_for_interactions,
@@ -1424,3 +1425,430 @@ async def test_transform_interactions_stream_usage_priority_and_partial() -> Non
         )
     ]
     chat_log_partial.async_trace.assert_not_called()
+
+
+async def test_convert_chat_log_to_interactions_steps_simple(
+    hass: HomeAssistant,
+) -> None:
+    """Test converting basic user and assistant conversation history to steps."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    chat_log.async_add_assistant_content_without_tools(
+        conversation.AssistantContent(
+            agent_id="test_agent",
+            content="Hello there!",
+        )
+    )
+    chat_log.async_add_user_content(conversation.UserContent(content="How are you?"))
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert len(steps) == 3
+    assert steps[0] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="Hello")]
+    )
+    assert steps[1] == interactions.ModelOutputStep(
+        content=[interactions.TextContent(text="Hello there!")]
+    )
+    assert steps[2] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="How are you?")]
+    )
+
+
+async def test_convert_chat_log_to_interactions_steps_google_search_multiturn(
+    hass: HomeAssistant,
+) -> None:
+    """Test converting Google Search conversation turn to steps for multi-turn follow-up."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="who won Super Bowl LX 2026?")
+    )
+
+    search_sig = "search_sig_super_bowl_123"
+    thought_sig = "thought_sig_super_bowl_456"
+
+    chat_log.async_add_assistant_content_without_tools(
+        conversation.AssistantContent(
+            agent_id="test_agent",
+            content="The **Seattle Seahawks** won Super Bowl LX on February 8, 2026.",
+            tool_calls=[
+                llm.ToolInput(
+                    tool_name="google_search",
+                    tool_args={
+                        "queries": [
+                            "Super Bowl LX 2026 winner",
+                            "Super Bowl LX date location",
+                        ]
+                    },
+                    id="call_491782",
+                    external=True,
+                )
+            ],
+            native=ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="google_search_call",
+                        index=0,
+                        length=0,
+                        thought_signature=search_sig,
+                    ),
+                    PartDetails(
+                        part_type="thought",
+                        index=0,
+                        length=0,
+                        thought_signature=thought_sig,
+                    ),
+                ]
+            ),
+        )
+    )
+
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="what is the score")
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert len(steps) == 5
+    assert steps[0] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="who won Super Bowl LX 2026?")]
+    )
+    assert steps[1] == interactions.GoogleSearchCallStep(
+        arguments=interactions.GoogleSearchCallArguments(
+            queries=[
+                "Super Bowl LX 2026 winner",
+                "Super Bowl LX date location",
+            ]
+        ),
+        id="call_491782",
+        signature=search_sig,
+        search_type="web_search",
+    )
+    assert steps[2] == interactions.ThoughtStep(
+        signature=thought_sig,
+    )
+    assert steps[3] == interactions.ModelOutputStep(
+        content=[
+            interactions.TextContent(
+                text="The **Seattle Seahawks** won Super Bowl LX on February 8, 2026."
+            )
+        ]
+    )
+    assert steps[4] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="what is the score")]
+    )
+
+    request = build_interaction_request(
+        model="gemini-3.8-flash",
+        input_content=steps,
+        stream=True,
+    )
+    assert request["input"] == steps
+    assert request["model"] == "gemini-3.8-flash"
+    assert request["store"] is False
+    assert request["stream"] is True
+
+
+async def test_convert_chat_log_to_interactions_steps_userland_tool_multiturn(
+    hass: HomeAssistant,
+) -> None:
+    """Test converting userland tool call and result to steps."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="What is the weather in Paris?")
+    )
+
+    thought_sig_1 = "sig_weather_call_1"
+    thought_sig_2 = "sig_weather_output_2"
+    tool_call_events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(index=0, step=interactions.ThoughtStep()),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.ThoughtSignatureDelta(signature=thought_sig_1),
+        ),
+        interactions.StepStop(index=0),
+        interactions.StepStart(
+            index=1,
+            step=interactions.FunctionCallStep(
+                arguments={},
+                id="call_647382",
+                name="get_weather",
+            ),
+        ),
+        interactions.StepDelta(
+            index=1,
+            delta=interactions.ArgumentsDelta(arguments='{"location":"Paris"}'),
+        ),
+        interactions.StepStop(index=1),
+    ]
+
+    chat_log.llm_api = MagicMock()
+    chat_log.llm_api.async_call_tool = AsyncMock(
+        return_value=llm.ToolResult(data={"temperature": "18°C", "condition": "Sunny"})
+    )
+
+    async for _ in chat_log.async_add_delta_content_stream(
+        "test_agent",
+        transform_interactions_stream(chat_log, _async_iter_events(tool_call_events)),
+    ):
+        pass
+
+    response_events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(index=0, step=interactions.ThoughtStep()),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.ThoughtSignatureDelta(signature=thought_sig_2),
+        ),
+        interactions.StepStop(index=0),
+        interactions.StepStart(index=1, step=interactions.ModelOutputStep()),
+        interactions.StepDelta(
+            index=1,
+            delta=interactions.TextDelta(
+                text="The weather in Paris is sunny and 18°C."
+            ),
+        ),
+        interactions.StepStop(index=1),
+    ]
+
+    async for _ in chat_log.async_add_delta_content_stream(
+        "test_agent",
+        transform_interactions_stream(chat_log, _async_iter_events(response_events)),
+    ):
+        pass
+
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="What should I wear there?")
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert len(steps) == 7
+    assert steps[0] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="What is the weather in Paris?")]
+    )
+    assert steps[1] == interactions.ThoughtStep(signature=thought_sig_1)
+    assert steps[2] == interactions.FunctionCallStep(
+        arguments={"location": "Paris"},
+        id="call_647382",
+        name="get_weather",
+    )
+    assert steps[3] == interactions.FunctionResultStep(
+        call_id="call_647382",
+        name="get_weather",
+        result={"temperature": "18°C", "condition": "Sunny"},
+    )
+    assert steps[4] == interactions.ThoughtStep(signature=thought_sig_2)
+    assert steps[5] == interactions.ModelOutputStep(
+        content=[
+            interactions.TextContent(text="The weather in Paris is sunny and 18°C.")
+        ]
+    )
+    assert steps[6] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="What should I wear there?")]
+    )
+
+
+async def test_convert_chat_log_to_interactions_steps_tool_error(
+    hass: HomeAssistant,
+) -> None:
+    """Test converting tool error result to FunctionResultStep with is_error flag."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Turn on the living room light")
+    )
+
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            step=interactions.FunctionCallStep(
+                arguments={"entity_id": "light.living_room"},
+                id="call_999",
+                name="turn_on",
+            ),
+        ),
+        interactions.StepStop(index=0),
+    ]
+
+    chat_log.llm_api = MagicMock()
+    chat_log.llm_api.async_call_tool = AsyncMock(
+        return_value=llm.ToolResult(data={"error": "Device unreachable"}, error=True)
+    )
+
+    async for _ in chat_log.async_add_delta_content_stream(
+        "test_agent",
+        transform_interactions_stream(chat_log, _async_iter_events(events)),
+    ):
+        pass
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert len(steps) == 3
+    assert steps[0] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="Turn on the living room light")]
+    )
+    assert steps[1] == interactions.FunctionCallStep(
+        arguments={"entity_id": "light.living_room"},
+        id="call_999",
+        name="turn_on",
+    )
+    assert steps[2] == interactions.FunctionResultStep(
+        call_id="call_999",
+        name="turn_on",
+        result={"error": "Device unreachable"},
+        is_error=True,
+    )
+
+
+async def test_convert_chat_log_to_interactions_steps_thought_with_signature(
+    hass: HomeAssistant,
+) -> None:
+    """Test converting thinking_content with thought signature to ThoughtStep."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(conversation.UserContent(content="What is 2+2?"))
+
+    thought_sig = "thought_sig_calc_123"
+
+    chat_log.async_add_assistant_content_without_tools(
+        conversation.AssistantContent(
+            agent_id="test_agent",
+            thinking_content="Calculating 2+2=4.",
+            content="2 + 2 = 4.",
+            native=ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="thought",
+                        index=0,
+                        length=18,
+                        thought_signature=thought_sig,
+                    )
+                ]
+            ),
+        )
+    )
+
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="And what is 4+4?")
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert len(steps) == 4
+    assert steps[0] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="What is 2+2?")]
+    )
+    assert steps[1] == interactions.ThoughtStep(
+        signature=thought_sig,
+        summary=[interactions.TextContent(text="Calculating 2+2=4.")],
+    )
+    assert steps[2] == interactions.ModelOutputStep(
+        content=[interactions.TextContent(text="2 + 2 = 4.")]
+    )
+    assert steps[3] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="And what is 4+4?")]
+    )
+
+
+async def test_convert_chat_log_to_interactions_steps_multi_thought_and_search(
+    hass: HomeAssistant,
+) -> None:
+    """Test converting history with multiple thoughts and searches chronologically."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="What should I wear in Paris?")
+    )
+
+    thought_1 = "Checking weather first."
+    thought_2 = "Checking clothing recommendations."
+    sig_t1 = "sig_thought_1"
+    sig_t2 = "sig_thought_2"
+    sig_s1 = "sig_search_1"
+    sig_s2 = "sig_search_2"
+
+    chat_log.async_add_assistant_content_without_tools(
+        conversation.AssistantContent(
+            agent_id="test_agent",
+            content="Wear a light jacket!",
+            thinking_content=f"{thought_1}{thought_2}",
+            tool_calls=[
+                llm.ToolInput(
+                    tool_name="google_search",
+                    tool_args={"queries": ["weather in Paris"]},
+                    id="search_call_1",
+                    external=True,
+                ),
+                llm.ToolInput(
+                    tool_name="google_search",
+                    tool_args={"queries": ["what to wear in Paris sunny 18C"]},
+                    id="search_call_2",
+                    external=True,
+                ),
+            ],
+            native=ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="thought",
+                        index=0,
+                        length=len(thought_1),
+                        thought_signature=sig_t1,
+                    ),
+                    PartDetails(
+                        part_type="google_search_call",
+                        index=0,
+                        length=0,
+                        thought_signature=sig_s1,
+                    ),
+                    PartDetails(
+                        part_type="thought",
+                        index=len(thought_1),
+                        length=len(thought_2),
+                        thought_signature=sig_t2,
+                    ),
+                    PartDetails(
+                        part_type="google_search_call",
+                        index=1,
+                        length=0,
+                        thought_signature=sig_s2,
+                    ),
+                ]
+            ),
+        )
+    )
+
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Any umbrella needed?")
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert len(steps) == 7
+    assert steps[0] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="What should I wear in Paris?")]
+    )
+    assert steps[1] == interactions.ThoughtStep(
+        signature=sig_t1,
+        summary=[interactions.TextContent(text=thought_1)],
+    )
+    assert steps[2] == interactions.GoogleSearchCallStep(
+        id="search_call_1",
+        arguments=interactions.GoogleSearchCallArguments(queries=["weather in Paris"]),
+        signature=sig_s1,
+        search_type="web_search",
+    )
+    assert steps[3] == interactions.ThoughtStep(
+        signature=sig_t2,
+        summary=[interactions.TextContent(text=thought_2)],
+    )
+    assert steps[4] == interactions.GoogleSearchCallStep(
+        id="search_call_2",
+        arguments=interactions.GoogleSearchCallArguments(
+            queries=["what to wear in Paris sunny 18C"]
+        ),
+        signature=sig_s2,
+        search_type="web_search",
+    )
+    assert steps[5] == interactions.ModelOutputStep(
+        content=[interactions.TextContent(text="Wear a light jacket!")]
+    )
+    assert steps[6] == interactions.UserInputStep(
+        content=[interactions.TextContent(text="Any umbrella needed?")]
+    )

@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import datetime as dt
 import json
 from typing import Any, cast
 
@@ -537,3 +538,206 @@ async def transform_interactions_stream(
     finally:
         if last_usage is not None and usage_callback is not None:
             usage_callback(TokenUsage.from_interaction_usage(last_usage))
+
+
+def _validate_tool_results(value: Any) -> Any:
+    """Recursively convert non-JSON-serializable types."""
+    if isinstance(value, (dt.time, dt.date)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return [_validate_tool_results(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _validate_tool_results(v) for k, v in value.items()}
+    return value
+
+
+def _convert_user_content_step(
+    content: conversation.UserContent,
+) -> interactions.UserInputStep:
+    """Convert UserContent into a UserInputStep."""
+    text = content.content or " "
+    return interactions.UserInputStep(content=[interactions.TextContent(text=text)])
+
+
+def _create_thought_step(
+    detail: PartDetails,
+    thinking_content: str | None,
+    single_thought: bool,
+) -> interactions.ThoughtStep:
+    """Create a ThoughtStep from PartDetails and thinking content."""
+    thought_text = ""
+    if thinking_content:
+        if detail.length > 0:
+            thought_text = thinking_content[detail.index : detail.index + detail.length]
+        elif single_thought:
+            thought_text = thinking_content
+        else:
+            thought_text = thinking_content[detail.index :]
+
+    summary: list[interactions.ThoughtSummaryContent] | None = (
+        [interactions.TextContent(text=thought_text)] if thought_text else None
+    )
+    return interactions.ThoughtStep(
+        signature=detail.thought_signature,
+        summary=summary,
+    )
+
+
+def _create_google_search_step(
+    tool_call: llm.ToolInput,
+    signature: str | None,
+) -> interactions.GoogleSearchCallStep:
+    """Create a GoogleSearchCallStep from ToolInput."""
+    queries = (
+        list(tool_call.tool_args["queries"])
+        if isinstance(tool_call.tool_args, dict)
+        and "queries" in tool_call.tool_args
+        and tool_call.tool_args["queries"] is not None
+        else None
+    )
+    return interactions.GoogleSearchCallStep(
+        id=tool_call.id,
+        arguments=interactions.GoogleSearchCallArguments(queries=queries),
+        signature=signature,
+        search_type="web_search",
+    )
+
+
+def _create_function_call_step(
+    tool_call: llm.ToolInput,
+) -> interactions.FunctionCallStep:
+    """Create a FunctionCallStep from ToolInput."""
+    args = tool_call.tool_args if isinstance(tool_call.tool_args, dict) else {}
+    return interactions.FunctionCallStep(
+        id=tool_call.id,
+        name=tool_call.tool_name,
+        arguments=args,
+    )
+
+
+def _find_tool_call(
+    tool_calls: list[llm.ToolInput] | None,
+    index: int,
+    is_search: bool,
+    handled_indices: set[int],
+) -> tuple[int, llm.ToolInput] | tuple[None, None]:
+    """Find matching tool call by index or next available."""
+    if not tool_calls:
+        return None, None
+
+    if 0 <= index < len(tool_calls):
+        cand = tool_calls[index]
+        if (cand.tool_name == "google_search") == is_search:
+            handled_indices.add(index)
+            return index, cand
+
+    for idx, cand in enumerate(tool_calls):
+        if (
+            idx not in handled_indices
+            and (cand.tool_name == "google_search") == is_search
+        ):
+            handled_indices.add(idx)
+            return idx, cand
+
+    return None, None
+
+
+def _convert_assistant_content_steps(
+    content: conversation.AssistantContent,
+) -> list[interactions.Step]:
+    """Convert AssistantContent into the corresponding interaction steps."""
+    steps: list[interactions.Step] = []
+    part_details = (
+        content.native.part_details
+        if isinstance(content.native, ContentDetails)
+        else []
+    )
+    handled_tool_indices: set[int] = set()
+    single_thought = len([d for d in part_details if d.part_type == "thought"]) == 1
+
+    for detail in part_details:
+        match detail.part_type:
+            case "thought":
+                steps.append(
+                    _create_thought_step(
+                        detail, content.thinking_content, single_thought
+                    )
+                )
+            case "google_search_call":
+                _, search_tool = _find_tool_call(
+                    content.tool_calls, detail.index, True, handled_tool_indices
+                )
+                if search_tool:
+                    steps.append(
+                        _create_google_search_step(
+                            search_tool, detail.thought_signature
+                        )
+                    )
+            case "function_call":
+                _, func_tool = _find_tool_call(
+                    content.tool_calls, detail.index, False, handled_tool_indices
+                )
+                if func_tool:
+                    steps.append(_create_function_call_step(func_tool))
+
+    if content.thinking_content and not any(
+        isinstance(s, interactions.ThoughtStep) for s in steps
+    ):
+        fallback_summary: list[interactions.ThoughtSummaryContent] = [
+            interactions.TextContent(text=content.thinking_content)
+        ]
+        steps.append(interactions.ThoughtStep(summary=fallback_summary))
+
+    if content.tool_calls:
+        for idx, tool_call in enumerate(content.tool_calls):
+            if idx in handled_tool_indices:
+                continue
+            if tool_call.tool_name == "google_search":
+                steps.append(_create_google_search_step(tool_call, None))
+            else:
+                steps.append(_create_function_call_step(tool_call))
+            handled_tool_indices.add(idx)
+
+    if content.content:
+        steps.append(
+            interactions.ModelOutputStep(
+                content=[interactions.TextContent(text=content.content)]
+            )
+        )
+
+    return steps
+
+
+def _convert_tool_result_step(
+    content: conversation.ToolResultContent,
+) -> interactions.FunctionResultStep:
+    """Convert ToolResultContent into a FunctionResultStep."""
+    result_data = (
+        _validate_tool_results(content.result.data)
+        if content.result.data is not None
+        else {}
+    )
+    return interactions.FunctionResultStep(
+        call_id=content.tool_call_id,
+        result=result_data,
+        is_error=True if content.result.error else None,
+        name=content.tool_name,
+    )
+
+
+def convert_chat_log_to_interactions_steps(
+    chat_log: conversation.ChatLog,
+) -> list[interactions.Step]:
+    """Convert Home Assistant ChatLog history into a sequence of interaction steps."""
+    steps: list[interactions.Step] = []
+
+    for content in chat_log.content:
+        match content:
+            case conversation.UserContent():
+                steps.append(_convert_user_content_step(content))
+            case conversation.AssistantContent():
+                steps.extend(_convert_assistant_content_steps(content))
+            case conversation.ToolResultContent():
+                steps.append(_convert_tool_result_step(content))
+
+    return steps
