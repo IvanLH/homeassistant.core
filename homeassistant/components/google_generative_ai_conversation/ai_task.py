@@ -130,6 +130,8 @@ class GoogleGenerativeAITaskEntity(
     ) -> ai_task.GenImageTaskResult:
         """Handle a generate image task using the Interactions API."""
         from google.genai import interactions  # noqa: PLC0415
+        from google.genai._gaos.errors import GenAiError  # noqa: PLC0415
+        from google.genai._interactions_errors import APIError as InteractionsAPIError  # noqa: PLC0415
 
         from .interactions import (  # noqa: PLC0415
             async_prepare_attachment_for_interactions,
@@ -160,11 +162,16 @@ class GoogleGenerativeAITaskEntity(
         )
         try:
             interaction = await self._genai_client.aio.interactions.create(**request)
-        except (APIError, ValueError) as err:
+        except (APIError, InteractionsAPIError, GenAiError, ValueError) as err:
             raise HomeAssistantError(f"Error generating image: {err}") from err
 
         if (usage := interaction.usage) is not None:
             self._async_report_usage(TokenUsage.from_interaction_usage(usage))
+
+        if interaction.status in ("failed", "cancelled"):
+            raise HomeAssistantError(
+                f"Error generating image: Status: {interaction.status}"
+            )
 
         try:
             image_data, mime_type = extract_output_image(interaction)
