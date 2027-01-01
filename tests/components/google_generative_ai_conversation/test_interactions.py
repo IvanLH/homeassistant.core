@@ -1,5 +1,7 @@
 """Tests for the Interactions API helpers in Google Generative AI Conversation."""
 
+import base64
+from pathlib import Path
 from typing import override
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,8 +30,16 @@ from homeassistant.components.google_generative_ai_conversation.entity import (
     TokenUsage,
 )
 from homeassistant.components.google_generative_ai_conversation.interactions import (
+    async_prepare_attachment_for_interactions,
+    async_prepare_chat_log_attachments,
     build_interaction_request,
     convert_chat_log_to_interactions_steps,
+    extract_output_audio,
+    extract_output_image,
+    format_audio_content,
+    format_audio_response_format,
+    format_image_content,
+    format_image_response_format,
     format_response_format,
     format_safety_settings,
     format_tools_for_interactions,
@@ -2079,3 +2089,467 @@ async def test_convert_chat_log_to_interactions_steps_fallbacks_and_id_isolation
             arguments={"x": 1},
         ),
     ]
+
+
+def test_format_image_content_inline_bytes() -> None:
+    """Test formatting image content via inline bytes."""
+    raw_bytes = b"sample_png_bytes"
+    expected_b64 = base64.b64encode(raw_bytes).decode("ascii")
+
+    content = format_image_content(data=raw_bytes, mime_type="image/png")
+    assert content == interactions.ImageContent(
+        type="image",
+        data=expected_b64,
+        mime_type="image/png",
+    )
+
+
+def test_format_image_content_inline_str() -> None:
+    """Test formatting image content via inline base64 string."""
+    b64_str = "aW1hZ2VfZGF0YQ=="
+    content = format_image_content(data=b64_str, mime_type="image/webp")
+    assert content == interactions.ImageContent(
+        type="image",
+        data=b64_str,
+        mime_type="image/webp",
+    )
+
+
+def test_format_image_content_validation() -> None:
+    """Test validation errors for format_image_content."""
+    with pytest.raises(ValueError, match="Cannot provide both"):
+        format_image_content(uri="https://example.com/img.jpg", data=b"bytes")
+
+    with pytest.raises(ValueError, match="Must provide either"):
+        format_image_content()
+
+
+def test_format_audio_content_inline_bytes() -> None:
+    """Test formatting audio content via inline bytes and validation."""
+    raw_bytes = b"sample_wav_bytes"
+    expected_b64 = base64.b64encode(raw_bytes).decode("ascii")
+
+    content = format_audio_content(
+        data=raw_bytes, mime_type="audio/wav", channels=1, sample_rate=16000
+    )
+    assert content == interactions.AudioContent(
+        type="audio",
+        data=expected_b64,
+        mime_type="audio/wav",
+        channels=1,
+        sample_rate=16000,
+    )
+
+    with pytest.raises(ValueError, match="Cannot provide both"):
+        format_audio_content(uri="https://example.com/a.wav", data=b"bytes")
+
+    with pytest.raises(ValueError, match="Either uri or data must be provided"):
+        format_audio_content()
+
+
+def test_format_image_response_format() -> None:
+    """Test formatting ImageResponseFormat."""
+    assert format_image_response_format() == interactions.ImageResponseFormat(
+        type="image",
+        delivery=None,
+    )
+    assert format_image_response_format(
+        mime_type="image/jpeg",
+        aspect_ratio="16:9",
+        image_size="1K",
+        delivery="uri",
+    ) == interactions.ImageResponseFormat(
+        type="image",
+        mime_type="image/jpeg",
+        aspect_ratio="16:9",
+        image_size="1K",
+        delivery="uri",
+    )
+
+
+def test_format_audio_response_format() -> None:
+    """Test formatting AudioResponseFormat."""
+    assert format_audio_response_format() == interactions.AudioResponseFormat(
+        type="audio",
+        delivery=None,
+    )
+    assert format_audio_response_format(
+        mime_type="audio/wav",
+        delivery="inline",
+        sample_rate=24000,
+        bit_rate=128000,
+    ) == interactions.AudioResponseFormat(
+        type="audio",
+        mime_type="audio/wav",
+        delivery="inline",
+        sample_rate=24000,
+        bit_rate=128000,
+    )
+
+
+def test_extract_output_image_from_output_image() -> None:
+    """Test extracting output image directly from interaction.output_image."""
+    raw_bytes = b"fake_output_image_data"
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    interaction = interactions.Interaction(
+        id="int_img_1",
+        model="models/gemini-2.5-flash-image",
+        status="completed",
+        output_image=interactions.ImageContent(
+            data=b64_str,
+            mime_type="image/jpeg",
+        ),
+    )
+
+    assert extract_output_image(interaction) == (raw_bytes, "image/jpeg")
+
+
+def test_extract_output_image_from_steps() -> None:
+    """Test extracting output image from interaction.steps."""
+    raw_bytes = b"fake_step_image_data"
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    interaction = interactions.Interaction(
+        id="int_img_step",
+        model="models/gemini-2.5-flash-image",
+        status="completed",
+        steps=[
+            interactions.ModelOutputStep(
+                content=[
+                    interactions.TextContent(text="Here is your image"),
+                    interactions.ImageContent(data=b64_str, mime_type="image/png"),
+                ]
+            )
+        ],
+    )
+
+    assert extract_output_image(interaction) == (raw_bytes, "image/png")
+
+
+def test_extract_output_image_missing() -> None:
+    """Test extract_output_image raises ValueError when no image is present."""
+    interaction = interactions.Interaction(
+        id="int_no_img",
+        model="models/gemini-2.5-flash-image",
+        status="completed",
+        output_text="No image here",
+    )
+
+    with pytest.raises(ValueError, match="Interaction did not contain an output image"):
+        extract_output_image(interaction)
+
+
+def test_extract_output_audio_from_output_audio() -> None:
+    """Test extracting output audio directly from interaction.output_audio."""
+    raw_bytes = b"fake_output_audio_data"
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    interaction = interactions.Interaction(
+        id="int_aud_1",
+        model="models/gemini-2.5-flash-preview-tts",
+        status="completed",
+        output_audio=interactions.AudioContent(
+            data=b64_str,
+            mime_type="audio/wav",
+        ),
+    )
+
+    assert extract_output_audio(interaction) == (raw_bytes, "audio/wav")
+
+
+def test_extract_output_audio_from_steps() -> None:
+    """Test extracting output audio from interaction.steps."""
+    raw_bytes = b"fake_step_audio_data"
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    interaction = interactions.Interaction(
+        id="int_aud_step",
+        model="models/gemini-2.5-flash-preview-tts",
+        status="completed",
+        steps=[
+            interactions.ModelOutputStep(
+                content=[
+                    interactions.AudioContent(data=b64_str, mime_type="audio/mp3"),
+                ]
+            )
+        ],
+    )
+
+    assert extract_output_audio(interaction) == (raw_bytes, "audio/mp3")
+
+
+def test_extract_output_audio_missing() -> None:
+    """Test extract_output_audio raises ValueError when no audio is present."""
+    interaction = interactions.Interaction(
+        id="int_no_aud",
+        model="models/gemini-2.5-flash-preview-tts",
+        status="completed",
+        output_text="No audio here",
+    )
+
+    with pytest.raises(ValueError, match="Interaction did not contain output audio"):
+        extract_output_audio(interaction)
+
+
+def test_build_interaction_request_image_output_single_shot() -> None:
+    """Test building single-shot non-streaming request for image generation."""
+    image_fmt = format_image_response_format(aspect_ratio="1:1")
+    request = build_interaction_request(
+        model="models/gemini-2.5-flash-image",
+        input_content="A cozy cottage in the forest",
+        response_format=image_fmt,
+        stream=False,
+    )
+
+    assert request["model"] == "models/gemini-2.5-flash-image"
+    assert request["input"] == "A cozy cottage in the forest"
+    assert request["response_format"] == image_fmt
+    assert request["stream"] is False
+    assert request["store"] is False
+
+
+def test_build_interaction_request_audio_output_single_shot() -> None:
+    """Test building single-shot non-streaming request for TTS."""
+    audio_fmt = format_audio_response_format(mime_type="audio/wav")
+    request = build_interaction_request(
+        model="models/gemini-2.5-flash-preview-tts",
+        input_content="Good morning! The weather is sunny.",
+        response_format=audio_fmt,
+        stream=False,
+    )
+
+    assert request["model"] == "models/gemini-2.5-flash-preview-tts"
+    assert request["input"] == "Good morning! The weather is sunny."
+    assert request["response_format"] == audio_fmt
+    assert request["stream"] is False
+    assert request["store"] is False
+
+
+def test_build_interaction_request_multimodal_content_input() -> None:
+    """Test building request with multimodal Content sequence input."""
+    img_content = format_image_content(
+        uri="https://generativelanguage.googleapis.com/v1beta/files/test_file",
+        mime_type="image/jpeg",
+    )
+    txt_content = interactions.TextContent(text="What is in this picture?")
+
+    request = build_interaction_request(
+        model="gemini-3.8-flash",
+        input_content=[img_content, txt_content],
+        stream=False,
+    )
+
+    assert request["model"] == "gemini-3.8-flash"
+    assert request["input"] == [img_content, txt_content]
+    assert request["stream"] is False
+    assert request["store"] is False
+
+
+async def test_convert_chat_log_to_interactions_steps_with_image_attachment(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test converting chat log with UserContent image attachment."""
+    img_file = tmp_path / "test.jpg"
+    img_file.write_bytes(b"image_content_123")
+    expected_b64 = base64.b64encode(b"image_content_123").decode("ascii")
+
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(
+            content="Describe this image",
+            attachments=[
+                conversation.Attachment(
+                    media_content_id="image_attachment_1",
+                    mime_type="image/jpeg",
+                    path=img_file,
+                )
+            ],
+        )
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+    assert len(steps) == 1
+    assert steps[0] == interactions.UserInputStep(
+        content=[
+            interactions.ImageContent(data=expected_b64, mime_type="image/jpeg"),
+            interactions.TextContent(text="Describe this image"),
+        ]
+    )
+
+
+async def test_convert_chat_log_to_interactions_steps_with_various_attachments(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test converting chat log with audio, video, PDF, and text attachments."""
+    audio_file = tmp_path / "sound.wav"
+    audio_file.write_bytes(b"audio_bytes_123")
+    audio_b64 = base64.b64encode(b"audio_bytes_123").decode("ascii")
+
+    video_file = tmp_path / "clip.mp4"
+    video_file.write_bytes(b"video_bytes_456")
+    video_b64 = base64.b64encode(b"video_bytes_456").decode("ascii")
+
+    pdf_file = tmp_path / "doc.pdf"
+    pdf_file.write_bytes(b"pdf_bytes_789")
+    pdf_b64 = base64.b64encode(b"pdf_bytes_789").decode("ascii")
+
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_text(
+        "Meeting notes: discussion about home automation.", encoding="utf-8"
+    )
+
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(
+            content="Process these attachments",
+            attachments=[
+                conversation.Attachment(
+                    media_content_id="audio_1",
+                    mime_type="audio/wav",
+                    path=audio_file,
+                ),
+                conversation.Attachment(
+                    media_content_id="video_1",
+                    mime_type="video/mp4",
+                    path=video_file,
+                ),
+                conversation.Attachment(
+                    media_content_id="pdf_1",
+                    mime_type="application/pdf",
+                    path=pdf_file,
+                ),
+                conversation.Attachment(
+                    media_content_id="txt_1",
+                    mime_type="text/plain",
+                    path=txt_file,
+                ),
+            ],
+        )
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+    assert len(steps) == 1
+    assert steps[0] == interactions.UserInputStep(
+        content=[
+            interactions.AudioContent(data=audio_b64, mime_type="audio/wav"),
+            interactions.VideoContent(data=video_b64, mime_type="video/mp4"),
+            interactions.DocumentContent(data=pdf_b64, mime_type="application/pdf"),
+            interactions.TextContent(
+                text="Meeting notes: discussion about home automation."
+            ),
+            interactions.TextContent(text="Process these attachments"),
+        ]
+    )
+
+
+async def test_convert_chat_log_to_interactions_steps_unsupported_attachment(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test converting chat log with unsupported attachment raises HomeAssistantError."""
+    zip_file = tmp_path / "archive.zip"
+    zip_file.write_bytes(b"PK000fakezip")
+
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(
+            content="Unzip this",
+            attachments=[
+                conversation.Attachment(
+                    media_content_id="zip_1",
+                    mime_type="application/zip",
+                    path=zip_file,
+                )
+            ],
+        )
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="Unsupported attachment type: application/zip"
+    ):
+        convert_chat_log_to_interactions_steps(chat_log)
+
+
+async def test_convert_chat_log_to_interactions_steps_missing_attachment_file(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test converting chat log with missing attachment file raises HomeAssistantError."""
+    non_existent_file = tmp_path / "does_not_exist.jpg"
+
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(
+            content="Look at this missing picture",
+            attachments=[
+                conversation.Attachment(
+                    media_content_id="missing_img",
+                    mime_type="image/jpeg",
+                    path=non_existent_file,
+                )
+            ],
+        )
+    )
+
+    with pytest.raises(HomeAssistantError, match="Attachment file not found"):
+        convert_chat_log_to_interactions_steps(chat_log)
+
+
+async def test_convert_chat_log_to_interactions_steps_attachment_caching(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test that prepared attachments are cached and disk I/O is not repeated."""
+    img_file = tmp_path / "photo.jpg"
+    img_file.write_bytes(b"initial_bytes")
+
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(
+            content="Photo query",
+            attachments=[
+                conversation.Attachment(
+                    media_content_id="photo_1",
+                    mime_type="image/jpeg",
+                    path=img_file,
+                )
+            ],
+        )
+    )
+
+    prepared = await async_prepare_chat_log_attachments(hass, chat_log)
+    assert "photo_1" in prepared
+    assert isinstance(prepared["photo_1"], interactions.ImageContent)
+
+    img_file.unlink()
+
+    steps = convert_chat_log_to_interactions_steps(
+        chat_log, prepared_attachments=prepared
+    )
+    assert len(steps) == 1
+    assert steps[0] == interactions.UserInputStep(
+        content=[
+            prepared["photo_1"],
+            interactions.TextContent(text="Photo query"),
+        ]
+    )
+
+
+async def test_async_prepare_attachment_for_interactions(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test preparing a single attachment asynchronously."""
+    img_file = tmp_path / "single.jpg"
+    img_file.write_bytes(b"single_image_data")
+    attachment = conversation.Attachment(
+        media_content_id="single_1",
+        mime_type="image/jpeg",
+        path=img_file,
+    )
+    content = await async_prepare_attachment_for_interactions(hass, attachment)
+    assert isinstance(content, interactions.ImageContent)
+    assert content.data == base64.b64encode(b"single_image_data").decode("ascii")
