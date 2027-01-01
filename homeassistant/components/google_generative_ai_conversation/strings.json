@@ -66,7 +66,7 @@
       },
       "entry_type": "Conversation agent",
       "error": {
-        "invalid_google_search_option": "Google Search can only be enabled if nothing is selected in the \"AI tools\" setting."
+        "invalid_google_search_option": "Google Search can only be enabled with \"AI tools\" when \"Use Interactions API\" is enabled."
       },
       "initiate_flow": {
         "reconfigure": "Reconfigure conversation agent",
@@ -94,7 +94,7 @@
             "use_interactions_api": "Use Interactions API"
           },
           "data_description": {
-            "enable_google_search_tool": "Only works if nothing is selected in the \"AI tools\" setting. See the documentation for a workaround to use it with \"Device control\".",
+            "enable_google_search_tool": "Can be used alongside \"AI tools\" when \"Use Interactions API\" is enabled. Without the Interactions API, only works if nothing is selected in \"AI tools\".",
             "llm_hass_api": "[%key:common::config_flow::data_description::llm_hass_api%]",
             "prompt": "Instruct how the LLM should respond. This can be a template.",
             "temperature": "Only sent for older Gemini models and non-Gemini models. Newer Gemini models and the latest text aliases use model defaults; your saved setting is kept.",

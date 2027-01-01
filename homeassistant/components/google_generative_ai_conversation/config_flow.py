@@ -278,11 +278,12 @@ class LLMSubentryFlowHandler(ConfigSubentryFlow):
         else:
             if user_input.get(CONF_LLM_HASS_API) is None:
                 user_input.pop(CONF_LLM_HASS_API, None)
-            # Don't allow to save options that enable the
-            # Google Search tool with an Assist API
+            # Don't allow to save options that enable the Google Search tool
+            # with an Assist API unless the Interactions API is enabled
             if not (
                 user_input.get(CONF_LLM_HASS_API)
                 and user_input.get(CONF_USE_GOOGLE_SEARCH_TOOL, False) is True
+                and not user_input.get(CONF_USE_INTERACTIONS_API, False)
             ):
                 if self._is_new:
                     return self.async_create_entry(
