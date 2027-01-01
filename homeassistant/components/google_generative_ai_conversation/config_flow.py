@@ -21,7 +21,7 @@ from homeassistant.config_entries import (
     SubentryFlowResult,
 )
 from homeassistant.const import CONF_API_KEY, CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant, callback, split_entity_id
 from homeassistant.helpers import llm
 from homeassistant.helpers.field_visibility import ConditionOperator, FieldCondition
 from homeassistant.helpers.selector import (
@@ -50,6 +50,7 @@ from .const import (
     CONF_DECISION_TYPE,
     CONF_HARASSMENT_BLOCK_THRESHOLD,
     CONF_HATE_BLOCK_THRESHOLD,
+    CONF_INPUT_ENTITIES,
     CONF_MAX_TOKENS,
     CONF_MIN_REFRESH_INTERVAL,
     CONF_RECOMMENDED,
@@ -95,6 +96,7 @@ from .const import (
     TIMEOUT_MILLIS,
     VOICES,
 )
+from .decisions import _NOISY_ATTRIBUTES, ENTITY_INCLUDE_PARTS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -620,10 +622,32 @@ async def google_generative_ai_config_option_schema(
 class DecisionSubentryFlowHandler(ConfigSubentryFlow):
     """Flow for managing decision subentries."""
 
+    def __init__(self) -> None:
+        """Initialize the decision subentry flow."""
+        super().__init__()
+        self._pending_data: dict[str, Any] = {}
+        self._pending_title: str | None = None
+        self._selected_entities: list[str] = []
+        self._configured_entities: list[dict[str, Any]] = []
+        self._existing_entity_configs: dict[str, dict[str, Any]] = {}
+
     @property
     def _is_new(self) -> bool:
         """Return if this is a new subentry."""
         return self.source == "user"
+
+    def _finish_flow(self, data: dict[str, Any]) -> SubentryFlowResult:
+        """Create or update the decision subentry."""
+        if self._is_new:
+            return self.async_create_entry(
+                title=self._pending_title or DEFAULT_DECISION_NAME,
+                data=data,
+            )
+        return self.async_update_and_abort(
+            self._get_entry(),
+            self._get_reconfigure_subentry(),
+            data=data,
+        )
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -647,25 +671,45 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
         options: Mapping[str, Any] = (
             {} if self._is_new else self._get_reconfigure_subentry().data
         )
+        existing_input_entities: list[Any] = list(
+            options.get(CONF_INPUT_ENTITIES) or ()
+        )
+        existing_entity_ids = [
+            item if isinstance(item, str) else item["entity_id"]
+            for item in existing_input_entities
+        ]
         errors: dict[str, str] = {}
 
         if user_input is not None:
             decision_type = user_input[CONF_DECISION_TYPE]
+            input_template = (
+                user_input.get(CONF_DECISION_INPUT_TEMPLATE) or ""
+            ).strip()
+            selected_entities: list[str] = list(
+                user_input.get(CONF_INPUT_ENTITIES) or ()
+            )
             if decision_type in ("choice", "score") and not user_input.get(
                 CONF_DECISION_CRITERIA
             ):
                 errors[CONF_DECISION_CRITERIA] = "criteria_required"
+            elif not input_template and not selected_entities:
+                errors["base"] = "input_required"
             else:
+                data = dict(user_input)
                 if self._is_new:
-                    return self.async_create_entry(
-                        title=user_input.pop(CONF_NAME),
-                        data=user_input,
-                    )
-                return self.async_update_and_abort(
-                    self._get_entry(),
-                    self._get_reconfigure_subentry(),
-                    data=user_input,
-                )
+                    self._pending_title = data.pop(CONF_NAME)
+                if selected_entities:
+                    self._pending_data = data
+                    self._selected_entities = selected_entities
+                    self._configured_entities = []
+                    self._existing_entity_configs = {
+                        item["entity_id"]: dict(item)
+                        for item in existing_input_entities
+                        if isinstance(item, Mapping)
+                    }
+                    return await self.async_step_configure_entities()
+                data[CONF_INPUT_ENTITIES] = []
+                return self._finish_flow(data)
 
         schema: dict[Any, Any] = {}
         if self._is_new:
@@ -702,7 +746,7 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
                     CONF_DECISION_INSTRUCTIONS,
                     default=options.get(CONF_DECISION_INSTRUCTIONS, ""),
                 ): TextSelector(TextSelectorConfig(multiline=True)),
-                probatio.Required(
+                probatio.Optional(
                     CONF_DECISION_INPUT_TEMPLATE,
                     default=options.get(CONF_DECISION_INPUT_TEMPLATE, ""),
                 ): TemplateSelector(),
@@ -712,6 +756,10 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
                         "suggested_value": options.get(CONF_DECISION_CRITERIA)
                     },
                 ): dict,
+                probatio.Optional(
+                    CONF_INPUT_ENTITIES,
+                    default=existing_entity_ids,
+                ): EntitySelector(EntitySelectorConfig(multiple=True)),
                 probatio.Optional(
                     CONF_WATCHED_ENTITIES,
                     default=options.get(CONF_WATCHED_ENTITIES, []),
@@ -743,4 +791,77 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
             step_id="set_options",
             data_schema=probatio.Schema(schema),
             errors=errors,
+        )
+
+    async def async_step_configure_entities(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Select which parts and attributes to include for each chosen entity."""
+        entity_id = self._selected_entities[len(self._configured_entities)]
+
+        if user_input is not None:
+            entry_cfg: dict[str, Any] = {
+                "entity_id": entity_id,
+                "include": list(user_input.get("include") or ()),
+            }
+            if selected_attrs := list(user_input.get("attributes") or ()):
+                entry_cfg["attributes"] = selected_attrs
+            self._configured_entities.append(entry_cfg)
+
+            if len(self._configured_entities) >= len(self._selected_entities):
+                data = {
+                    **self._pending_data,
+                    CONF_INPUT_ENTITIES: self._configured_entities,
+                }
+                return self._finish_flow(data)
+
+            entity_id = self._selected_entities[len(self._configured_entities)]
+
+        domain = split_entity_id(entity_id)[0]
+        is_media = domain in ("camera", "image")
+        allowed_parts = [
+            part for part in ENTITY_INCLUDE_PARTS if part != "image" or is_media
+        ]
+        existing = self._existing_entity_configs.get(entity_id, {})
+        default_include = list(
+            existing.get("include") or (["image"] if is_media else ["state"])
+        )
+
+        state = self.hass.states.get(entity_id)
+        attr_options = (
+            sorted(key for key in state.attributes if key not in _NOISY_ATTRIBUTES)
+            if state is not None
+            else []
+        )
+        default_attrs = list(existing.get("attributes") or ())
+
+        schema = probatio.Schema(
+            {
+                probatio.Required("include", default=default_include): SelectSelector(
+                    SelectSelectorConfig(
+                        options=allowed_parts,
+                        multiple=True,
+                        translation_key="decision_entity_part",
+                        mode=SelectSelectorMode.LIST,
+                    )
+                ),
+                probatio.Optional("attributes", default=default_attrs): SelectSelector(
+                    SelectSelectorConfig(
+                        options=attr_options,
+                        multiple=True,
+                        custom_value=True,
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+            }
+        )
+
+        return self.async_show_form(
+            step_id="configure_entities",
+            data_schema=schema,
+            description_placeholders={
+                "entity_id": entity_id,
+                "step": str(len(self._configured_entities) + 1),
+                "total": str(len(self._selected_entities)),
+            },
         )

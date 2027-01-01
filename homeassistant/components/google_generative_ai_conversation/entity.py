@@ -62,6 +62,7 @@ from .const import (
     CONF_DECISION_TYPE,
     CONF_HARASSMENT_BLOCK_THRESHOLD,
     CONF_HATE_BLOCK_THRESHOLD,
+    CONF_INPUT_ENTITIES,
     CONF_MAX_TOKENS,
     CONF_MIN_REFRESH_INTERVAL,
     CONF_REFRESH_INTERVAL,
@@ -1249,7 +1250,10 @@ class GoogleGenerativeAIDecisionBaseEntity(Entity):
         )
         self._instructions: str = subentry.data[CONF_DECISION_INSTRUCTIONS]
         self._criteria: Any = subentry.data.get(CONF_DECISION_CRITERIA)
-        self._input_template: str = subentry.data[CONF_DECISION_INPUT_TEMPLATE]
+        self._input_template: str = subentry.data.get(CONF_DECISION_INPUT_TEMPLATE, "")
+        self._input_entities: list[str | dict[str, Any]] = list(
+            subentry.data.get(CONF_INPUT_ENTITIES) or ()
+        )
         self._watched_entities: list[str] = list(
             subentry.data.get(CONF_WATCHED_ENTITIES) or ()
         )
@@ -1318,26 +1322,31 @@ class GoogleGenerativeAIDecisionBaseEntity(Entity):
         """Render the input template and evaluate the decision."""
         from .decisions import async_decide  # noqa: PLC0415
 
-        try:
-            rendered = Template(self._input_template, self.hass).async_render(
-                parse_result=False
-            )
-        except TemplateError as err:
-            LOGGER.error(
-                "Error rendering decision input template for %s: %s",
-                self.entity_id,
-                err,
-            )
-            self._attr_available = False
-            return
+        input_text = ""
+        if self._input_template:
+            try:
+                input_text = str(
+                    Template(self._input_template, self.hass).async_render(
+                        parse_result=False
+                    )
+                )
+            except TemplateError as err:
+                LOGGER.error(
+                    "Error rendering decision input template for %s: %s",
+                    self.entity_id,
+                    err,
+                )
+                self._attr_available = False
+                return
 
         try:
             response = await async_decide(
                 self.hass,
                 self._client,
                 model=self._model,
-                input_text=str(rendered),
+                input_text=input_text,
                 questions={DECISION_QUESTION_ID: self._build_question_spec()},
+                entities=self._input_entities or None,
             )
         except HomeAssistantError as err:
             LOGGER.error("Error updating decision entity %s: %s", self.entity_id, err)

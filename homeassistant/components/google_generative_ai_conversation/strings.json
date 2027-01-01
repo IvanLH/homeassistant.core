@@ -113,18 +113,32 @@
       },
       "entry_type": "Decision",
       "error": {
-        "criteria_required": "Criteria are required for choice and score decisions."
+        "criteria_required": "Criteria are required for choice and score decisions.",
+        "input_required": "Provide an input template or select at least one input entity."
       },
       "initiate_flow": {
         "reconfigure": "Reconfigure decision",
         "user": "Add decision"
       },
       "step": {
+        "configure_entities": {
+          "data": {
+            "attributes": "Specific attributes",
+            "include": "Include parts"
+          },
+          "data_description": {
+            "attributes": "Optional list of attribute keys to include. Leave empty to use all non-internal attributes when \"Attributes\" is selected.",
+            "include": "Choose which parts of this entity are sent to the Decisions API."
+          },
+          "description": "Configure input for `{entity_id}` ({step} of {total}).",
+          "title": "Configure entity input"
+        },
         "set_options": {
           "data": {
             "criteria": "Criteria",
             "decision_model": "[%key:common::generic::model%]",
             "decision_type": "Decision type",
+            "input_entities": "Input entities",
             "input_template": "Input template",
             "instructions": "Instructions",
             "min_refresh_interval": "Minimum refresh interval",
@@ -134,7 +148,8 @@
           },
           "data_description": {
             "criteria": "Optional for boolean (noul) decisions. Required mapping for choice or list of rubric descriptions for score.",
-            "input_template": "Template rendered to produce the text evaluated by the Decisions API.",
+            "input_entities": "Optional entities to feed into the Decisions API. You will pick which parts and attributes to include for each entity in the next step.",
+            "input_template": "Optional template rendered to produce text context evaluated by the Decisions API.",
             "instructions": "Question or rubric instructions for the decision.",
             "min_refresh_interval": "Cooldown in seconds between automatic refreshes triggered by watched entities (0 to disable).",
             "refresh_interval": "Optional periodic refresh interval in seconds (0 to disable).",

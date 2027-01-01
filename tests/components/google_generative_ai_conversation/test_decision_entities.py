@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 from types import MappingProxyType
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from google.genai import decisions, interactions
 from google.genai.errors import APIError
@@ -15,8 +15,12 @@ from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_DECISION_INSTRUCTIONS,
     CONF_DECISION_MODEL,
     CONF_DECISION_TYPE,
+<<<<<<< HEAD
     CONF_MIN_REFRESH_INTERVAL,
     CONF_REFRESH_INTERVAL,
+=======
+    CONF_INPUT_ENTITIES,
+>>>>>>> 3ff6dc27 (Add multi-step entity input wizard to decision subentry flow)
     CONF_WATCHED_ENTITIES,
     DOMAIN,
     RECOMMENDED_DECISION_MODEL,
@@ -315,6 +319,7 @@ async def test_decision_subentry_flow_validation_and_create(
     assert created["type"] is FlowResultType.CREATE_ENTRY
     assert created["title"] == "Package Check"
     assert created["data"][CONF_DECISION_TYPE] == "noul"
+    assert created["data"][CONF_INPUT_ENTITIES] == []
 
 
 @pytest.mark.usefixtures("mock_init_component")
@@ -393,3 +398,137 @@ async def test_refresh_interval_timer(
     state = hass.states.get(entity_id)
     assert state is not None
     assert state.state == STATE_ON
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_decision_subentry_flow_entity_wizard(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test multi-step wizard configures per-entity parts and attributes."""
+    hass.states.async_set("camera.front_porch", "streaming")
+    hass.states.async_set(
+        "light.porch",
+        "on",
+        {
+            "friendly_name": "Porch Light",
+            "brightness": 180,
+            "color_temp_kelvin": 2700,
+            "icon": "mdi:lightbulb",
+        },
+    )
+
+    result = await hass.config_entries.subentries.async_init(
+        (mock_config_entry.entry_id, "decision"),
+        context={"source": "user"},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "set_options"
+
+    no_input = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {
+            "name": "Porch Check",
+            CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
+            CONF_DECISION_TYPE: "noul",
+            CONF_DECISION_INSTRUCTIONS: "Is everything normal?",
+            CONF_DECISION_INPUT_TEMPLATE: "",
+        },
+    )
+    assert no_input["type"] is FlowResultType.FORM
+    assert no_input["errors"] == {"base": "input_required"}
+
+    step_camera = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {
+            "name": "Porch Check",
+            CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
+            CONF_DECISION_TYPE: "noul",
+            CONF_DECISION_INSTRUCTIONS: "Is everything normal?",
+            CONF_DECISION_INPUT_TEMPLATE: "",
+            CONF_INPUT_ENTITIES: ["camera.front_porch", "light.porch"],
+        },
+    )
+    assert step_camera["type"] is FlowResultType.FORM
+    assert step_camera["step_id"] == "configure_entities"
+    assert step_camera["description_placeholders"] == {
+        "entity_id": "camera.front_porch",
+        "step": "1",
+        "total": "2",
+    }
+
+    step_light = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {"include": ["image"]},
+    )
+    assert step_light["type"] is FlowResultType.FORM
+    assert step_light["step_id"] == "configure_entities"
+    assert step_light["description_placeholders"] == {
+        "entity_id": "light.porch",
+        "step": "2",
+        "total": "2",
+    }
+
+    created = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {
+            "include": ["state", "last_changed"],
+            "attributes": ["brightness"],
+        },
+    )
+    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert created["title"] == "Porch Check"
+    assert created["data"][CONF_INPUT_ENTITIES] == [
+        {"entity_id": "camera.front_porch", "include": ["image"]},
+        {
+            "entity_id": "light.porch",
+            "include": ["state", "last_changed"],
+            "attributes": ["brightness"],
+        },
+    ]
+
+    await hass.async_block_till_done()
+    subentry = next(
+        sub
+        for sub in mock_config_entry.subentries.values()
+        if sub.subentry_type == "decision" and sub.title == "Porch Check"
+    )
+    entity_id = entity_registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, subentry.subentry_id
+    )
+    assert entity_id is not None
+
+    mock_image = type(
+        "_Img", (), {"content": b"\xff\xd8\xff\xe0cam", "content_type": "image/jpeg"}
+    )()
+    mock_create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={
+                "decision": decisions.NoulAnswer(
+                    type="noul", noul=0.91, confidence=0.94
+                )
+            }
+        )
+    )
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    with patch(
+        "homeassistant.components.google_generative_ai_conversation.decisions.camera.async_get_image",
+        return_value=mock_image,
+    ):
+        await hass.services.async_call(
+            "homeassistant",
+            "update_entity",
+            {"entity_id": entity_id},
+            blocking=True,
+        )
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == STATE_ON
+    sent_input = mock_create.call_args.kwargs["input"]
+    assert isinstance(sent_input[0], interactions.ImageContent)
+    assert isinstance(sent_input[1], interactions.TextContent)
+    assert '"brightness": 180' in sent_input[1].text
+    assert "color_temp_kelvin" not in sent_input[1].text
