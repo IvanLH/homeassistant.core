@@ -8,6 +8,7 @@ import datetime as dt
 import mimetypes
 from pathlib import Path
 import re
+import time
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
 from google.genai import Client
@@ -47,6 +48,7 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.event import (
     EventStateChangedData,
     async_track_state_change_event,
+    async_track_time_interval,
 )
 from homeassistant.helpers.template import Template
 
@@ -61,6 +63,8 @@ from .const import (
     CONF_HARASSMENT_BLOCK_THRESHOLD,
     CONF_HATE_BLOCK_THRESHOLD,
     CONF_MAX_TOKENS,
+    CONF_MIN_REFRESH_INTERVAL,
+    CONF_REFRESH_INTERVAL,
     CONF_SEXUAL_BLOCK_THRESHOLD,
     CONF_TEMPERATURE,
     CONF_THINKING_BUDGET,
@@ -1249,11 +1253,16 @@ class GoogleGenerativeAIDecisionBaseEntity(Entity):
         self._watched_entities: list[str] = list(
             subentry.data.get(CONF_WATCHED_ENTITIES) or ()
         )
+        self._min_refresh_interval = float(
+            subentry.data.get(CONF_MIN_REFRESH_INTERVAL) or 0
+        )
+        self._refresh_interval = float(subentry.data.get(CONF_REFRESH_INTERVAL) or 0)
+        self._last_refresh_monotonic: float | None = None
         self._last_answer: Any = None
 
     @override
     async def async_added_to_hass(self) -> None:
-        """Subscribe to watched entity state changes if configured."""
+        """Subscribe to watched entity state changes and optional refresh timer."""
         await super().async_added_to_hass()
         if self._watched_entities:
             self.async_on_remove(
@@ -1263,10 +1272,36 @@ class GoogleGenerativeAIDecisionBaseEntity(Entity):
                     self._handle_watched_state_change,
                 )
             )
+        if self._refresh_interval > 0:
+            self.async_on_remove(
+                async_track_time_interval(
+                    self.hass,
+                    self._handle_refresh_timer,
+                    dt.timedelta(seconds=self._refresh_interval),
+                )
+            )
 
     @callback
     def _handle_watched_state_change(self, event: Event[EventStateChangedData]) -> None:
         """Schedule a decision refresh when a watched entity changes state."""
+        now = time.monotonic()
+        if (
+            self._min_refresh_interval > 0
+            and self._last_refresh_monotonic is not None
+            and (now - self._last_refresh_monotonic) < self._min_refresh_interval
+        ):
+            LOGGER.debug(
+                "Skipping decision refresh for %s due to min_refresh_interval",
+                self.entity_id,
+            )
+            return
+        self._last_refresh_monotonic = now
+        self.async_schedule_update_ha_state(force_refresh=True)
+
+    @callback
+    def _handle_refresh_timer(self, now: dt.datetime) -> None:
+        """Schedule a decision refresh on the configured periodic timer."""
+        self._last_refresh_monotonic = time.monotonic()
         self.async_schedule_update_ha_state(force_refresh=True)
 
     def _build_question_spec(self) -> dict[str, Any]:

@@ -127,13 +127,17 @@
             "decision_type": "Decision type",
             "input_template": "Input template",
             "instructions": "Instructions",
+            "min_refresh_interval": "Minimum refresh interval",
             "name": "[%key:common::config_flow::data::name%]",
+            "refresh_interval": "Refresh interval",
             "watched_entities": "Watched entities"
           },
           "data_description": {
             "criteria": "Optional for boolean (noul) decisions. Required mapping for choice or list of rubric descriptions for score.",
             "input_template": "Template rendered to produce the text evaluated by the Decisions API.",
             "instructions": "Question or rubric instructions for the decision.",
+            "min_refresh_interval": "Cooldown in seconds between automatic refreshes triggered by watched entities (0 to disable).",
+            "refresh_interval": "Optional periodic refresh interval in seconds (0 to disable).",
             "watched_entities": "Entities whose state changes trigger a refresh. Leave empty for manual refresh only."
           }
         }

@@ -51,7 +51,9 @@ from .const import (
     CONF_HARASSMENT_BLOCK_THRESHOLD,
     CONF_HATE_BLOCK_THRESHOLD,
     CONF_MAX_TOKENS,
+    CONF_MIN_REFRESH_INTERVAL,
     CONF_RECOMMENDED,
+    CONF_REFRESH_INTERVAL,
     CONF_SEXUAL_BLOCK_THRESHOLD,
     CONF_TEMPERATURE,
     CONF_THINKING_BUDGET,
@@ -714,6 +716,26 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
                     CONF_WATCHED_ENTITIES,
                     default=options.get(CONF_WATCHED_ENTITIES, []),
                 ): EntitySelector(EntitySelectorConfig(multiple=True)),
+                probatio.Optional(
+                    CONF_MIN_REFRESH_INTERVAL,
+                    default=options.get(CONF_MIN_REFRESH_INTERVAL, 0),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="s",
+                    )
+                ),
+                probatio.Optional(  # pylint: disable=home-assistant-config-flow-polling-field
+                    CONF_REFRESH_INTERVAL,
+                    default=options.get(CONF_REFRESH_INTERVAL, 0),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="s",
+                    )
+                ),
             }
         )
 

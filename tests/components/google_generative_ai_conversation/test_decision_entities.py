@@ -1,12 +1,13 @@
 """Tests for Google Generative AI Decision entities and subentry flow."""
 
+from datetime import timedelta
 from types import MappingProxyType
 from unittest.mock import AsyncMock
 
 from google.genai import decisions, interactions
 from google.genai.errors import APIError
 import pytest
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_DECISION_CRITERIA,
@@ -14,6 +15,8 @@ from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_DECISION_INSTRUCTIONS,
     CONF_DECISION_MODEL,
     CONF_DECISION_TYPE,
+    CONF_MIN_REFRESH_INTERVAL,
+    CONF_REFRESH_INTERVAL,
     CONF_WATCHED_ENTITIES,
     DOMAIN,
     RECOMMENDED_DECISION_MODEL,
@@ -26,6 +29,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.util import dt as dt_util
 
 
 async def _add_decision_subentry(
@@ -38,6 +42,8 @@ async def _add_decision_subentry(
     input_template: str = "{{ states('sensor.test') }}",
     criteria: object = None,
     watched_entities: list[str] | None = None,
+    min_refresh_interval: float | None = None,
+    refresh_interval: float | None = None,
 ) -> ConfigSubentry:
     """Create and attach a decision subentry, then reload the config entry."""
     data: dict[str, object] = {
@@ -50,6 +56,10 @@ async def _add_decision_subentry(
         data[CONF_DECISION_CRITERIA] = criteria
     if watched_entities is not None:
         data[CONF_WATCHED_ENTITIES] = watched_entities
+    if min_refresh_interval is not None:
+        data[CONF_MIN_REFRESH_INTERVAL] = min_refresh_interval
+    if refresh_interval is not None:
+        data[CONF_REFRESH_INTERVAL] = refresh_interval
 
     subentry = ConfigSubentry(
         data=MappingProxyType(data),
@@ -305,3 +315,81 @@ async def test_decision_subentry_flow_validation_and_create(
     assert created["type"] is FlowResultType.CREATE_ENTRY
     assert created["title"] == "Package Check"
     assert created["data"][CONF_DECISION_TYPE] == "noul"
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_min_refresh_interval_throttles_watched_entity(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test min_refresh_interval skips rapid watched entity state flips."""
+    hass.states.async_set("sensor.test", "idle")
+    subentry = await _add_decision_subentry(
+        hass,
+        mock_config_entry,
+        title="Throttled Check",
+        decision_type="noul",
+        watched_entities=["sensor.test"],
+        min_refresh_interval=60,
+    )
+    assert (
+        entity_registry.async_get_entity_id(
+            "binary_sensor", DOMAIN, subentry.subentry_id
+        )
+        is not None
+    )
+
+    mock_create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={
+                "decision": decisions.NoulAnswer(type="noul", noul=0.9, confidence=0.9)
+            }
+        )
+    )
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    hass.states.async_set("sensor.test", "flip1")
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.test", "flip2")
+    await hass.async_block_till_done()
+
+    mock_create.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_refresh_interval_timer(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test periodic refresh_interval triggers decision updates."""
+    hass.states.async_set("sensor.test", "steady")
+    subentry = await _add_decision_subentry(
+        hass,
+        mock_config_entry,
+        title="Periodic Check",
+        decision_type="noul",
+        refresh_interval=30,
+    )
+    entity_id = entity_registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, subentry.subentry_id
+    )
+    assert entity_id is not None
+
+    mock_create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={
+                "decision": decisions.NoulAnswer(type="noul", noul=0.8, confidence=0.85)
+            }
+        )
+    )
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+
+    mock_create.assert_awaited_once()
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == STATE_ON
