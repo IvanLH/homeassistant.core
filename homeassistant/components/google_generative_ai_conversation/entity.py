@@ -58,6 +58,7 @@ from .const import (
     CONF_TOP_K,
     CONF_TOP_P,
     CONF_USE_GOOGLE_SEARCH_TOOL,
+    CONF_USE_INTERACTIONS_API,
     DOMAIN,
     FILE_POLLING_INTERVAL_SECONDS,
     LIVE_MODEL,
@@ -72,6 +73,7 @@ from .const import (
     RECOMMENDED_TOP_K,
     RECOMMENDED_TOP_P,
     RECOMMENDED_TTS_MODEL,
+    RECOMMENDED_USE_INTERACTIONS_API,
     SIGNAL_USAGE,
     TIMEOUT_MILLIS,
 )
@@ -803,6 +805,107 @@ class GoogleGenerativeAILLMBaseEntity(Entity):
             self.hass, SIGNAL_USAGE.format(self.subentry.subentry_id), usage
         )
 
+    async def _async_handle_chat_log_via_interactions(
+        self,
+        chat_log: conversation.ChatLog,
+        structure: probatio.Schema | None = None,
+        default_max_tokens: int | None = None,
+        max_iterations: int = MAX_TOOL_ITERATIONS,
+    ) -> None:
+        """Generate an answer for the chat log using the Interactions API."""
+        from google.genai import interactions  # noqa: PLC0415
+
+        from .interactions import (  # noqa: PLC0415
+            async_prepare_chat_log_attachments,
+            build_interaction_request,
+            convert_chat_log_to_interactions_steps,
+            format_response_format,
+            format_tools_for_interactions,
+            transform_interactions_stream,
+        )
+
+        options = self.subentry.data
+        model_name = options.get(CONF_CHAT_MODEL, self.default_model)
+        prompt_content = cast(conversation.SystemContent, chat_log.content[0])
+        if not prompt_content.content:
+            raise HomeAssistantError("Invalid prompt content")
+        prompt = prompt_content.content
+
+        tools = format_tools_for_interactions(
+            chat_log.llm_api.tools if chat_log.llm_api else None,
+            custom_serializer=(
+                chat_log.llm_api.custom_serializer if chat_log.llm_api else None
+            ),
+            enable_google_search=options.get(CONF_USE_GOOGLE_SEARCH_TOOL) is True,
+        )
+        response_format = format_response_format(
+            structure,
+            custom_serializer=(
+                chat_log.llm_api.custom_serializer if chat_log.llm_api else None
+            ),
+        )
+
+        supports_system_instruction = (
+            "gemma" not in model_name
+            and "gemini-2.0-flash-preview-image-generation" not in model_name
+        )
+
+        prepared_attachments = await async_prepare_chat_log_attachments(
+            self.hass, chat_log
+        )
+
+        for _iteration in range(max_iterations):
+            steps = convert_chat_log_to_interactions_steps(
+                chat_log, prepared_attachments=prepared_attachments
+            )
+            if not supports_system_instruction:
+                steps = [
+                    interactions.UserInputStep(
+                        content=[interactions.TextContent(text=prompt)]
+                    ),
+                    interactions.ModelOutputStep(
+                        content=[interactions.TextContent(text="Ok")]
+                    ),
+                    *steps,
+                ]
+
+            request = build_interaction_request(
+                model=model_name,
+                input_content=steps,
+                options=options,
+                system_instruction=prompt if supports_system_instruction else None,
+                tools=tools or None,
+                response_format=response_format,
+                default_max_tokens=default_max_tokens,
+                stream=True,
+            )
+
+            try:
+                stream = await self._genai_client.aio.interactions.create(**request)
+            except (APIError, ClientError, ValueError) as err:
+                raise HomeAssistantError(ERROR_GETTING_RESPONSE) from err
+
+            has_tool_results = False
+            async for content in chat_log.async_add_delta_content_stream(
+                self.entity_id,
+                transform_interactions_stream(
+                    chat_log,
+                    stream,
+                    self._async_report_usage,
+                ),
+            ):
+                if isinstance(content, conversation.ToolResultContent):
+                    has_tool_results = True
+
+            if not chat_log.unresponded_tool_results:
+                break
+
+            if not has_tool_results:
+                chat_log.async_add_assistant_content_without_tools(
+                    conversation.AssistantContent(agent_id=self.entity_id, content="")
+                )
+                break
+
     async def _async_handle_chat_log(
         self,
         chat_log: conversation.ChatLog,
@@ -812,6 +915,14 @@ class GoogleGenerativeAILLMBaseEntity(Entity):
     ) -> None:
         """Generate an answer for the chat log."""
         options = self.subentry.data
+        if options.get(CONF_USE_INTERACTIONS_API, RECOMMENDED_USE_INTERACTIONS_API):
+            await self._async_handle_chat_log_via_interactions(
+                chat_log,
+                structure=structure,
+                default_max_tokens=default_max_tokens,
+                max_iterations=max_iterations,
+            )
+            return
 
         tools: ToolListUnion | None = None
         if chat_log.llm_api:

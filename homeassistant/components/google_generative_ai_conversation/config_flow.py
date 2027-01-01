@@ -23,7 +23,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_API_KEY, CONF_LLM_HASS_API, CONF_NAME, CONF_PROMPT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import llm
-from homeassistant.helpers.field_visibility import FieldCondition
+from homeassistant.helpers.field_visibility import ConditionOperator, FieldCondition
 from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
@@ -50,6 +50,7 @@ from .const import (
     CONF_TOP_K,
     CONF_TOP_P,
     CONF_USE_GOOGLE_SEARCH_TOOL,
+    CONF_USE_INTERACTIONS_API,
     CONF_VOICE,
     DEFAULT_AI_TASK_NAME,
     DEFAULT_CONVERSATION_NAME,
@@ -75,6 +76,7 @@ from .const import (
     RECOMMENDED_TTS_MODEL,
     RECOMMENDED_TTS_OPTIONS,
     RECOMMENDED_USE_GOOGLE_SEARCH_TOOL,
+    RECOMMENDED_USE_INTERACTIONS_API,
     RECOMMENDED_VOICE,
     TIMEOUT_MILLIS,
     VOICES,
@@ -461,8 +463,21 @@ async def google_generative_ai_config_option_schema(
         "field": CONF_RECOMMENDED,
         "value": False,
     }
+    not_interactions_api: FieldCondition = {
+        "field": CONF_USE_INTERACTIONS_API,
+        "operator": ConditionOperator.NOT_EQ,
+        "value": True,
+    }
     schema.update(
         {
+            data_entry_flow.Optional(
+                CONF_USE_INTERACTIONS_API,
+                description={
+                    "suggested_value": options.get(CONF_USE_INTERACTIONS_API),
+                },
+                default=RECOMMENDED_USE_INTERACTIONS_API,
+                visible=not_recommended,
+            ): bool,
             data_entry_flow.Optional(
                 CONF_CHAT_MODEL,
                 description={"suggested_value": options.get(CONF_CHAT_MODEL)},
@@ -493,7 +508,7 @@ async def google_generative_ai_config_option_schema(
                     CONF_TOP_K,
                     description={"suggested_value": options.get(CONF_TOP_K)},
                     default=RECOMMENDED_TOP_K,
-                    visible=not_recommended,
+                    visible=[not_recommended, not_interactions_api],
                 ): int,
                 data_entry_flow.Optional(
                     CONF_MAX_TOKENS,
@@ -505,7 +520,7 @@ async def google_generative_ai_config_option_schema(
                     CONF_THINKING_BUDGET,
                     description={"suggested_value": options.get(CONF_THINKING_BUDGET)},
                     default=RECOMMENDED_THINKING_BUDGET,
-                    visible=not_recommended,
+                    visible=[not_recommended, not_interactions_api],
                 ): probatio.All(
                     NumberSelector(
                         NumberSelectorConfig(
