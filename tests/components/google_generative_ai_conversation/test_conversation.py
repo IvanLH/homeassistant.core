@@ -1560,6 +1560,21 @@ async def test_conversation_interactions_api_basic(
             ),
         )
 
+    from homeassistant.components.google_generative_ai_conversation.const import (  # noqa: PLC0415
+        SIGNAL_USAGE,
+    )
+    from homeassistant.components.google_generative_ai_conversation.entity import (  # noqa: PLC0415
+        TokenUsage,
+    )
+    from homeassistant.helpers.dispatcher import async_dispatcher_connect  # noqa: PLC0415
+
+    usages: list[TokenUsage] = []
+    unsub = async_dispatcher_connect(
+        hass,
+        SIGNAL_USAGE.format(subentry.subentry_id),
+        usages.append,
+    )
+
     with patch.object(
         mock_config_entry.runtime_data.aio.interactions,
         "create",
@@ -1573,6 +1588,7 @@ async def test_conversation_interactions_api_basic(
             agent_id="conversation.google_ai_conversation",
             device_id="test_device",
         )
+    unsub()
 
     assert result.response.response_type is intent.IntentResponseType.ACTION_DONE
     assert (
@@ -1585,6 +1601,9 @@ async def test_conversation_interactions_api_basic(
     assert kwargs["stream"] is True
     assert "safety_settings" in kwargs
     assert "system_instruction" in kwargs
+    assert usages == [
+        TokenUsage(input_tokens=12, cached_input_tokens=2, output_tokens=7)
+    ]
 
 
 @pytest.mark.usefixtures("mock_init_component")
@@ -1633,9 +1652,49 @@ async def test_conversation_interactions_api_gemma_no_system_instruction(
     assert result.response.as_dict()["speech"]["plain"]["speech"] == "Gemma reply"
     kwargs = mock_create.call_args.kwargs
     assert "system_instruction" not in kwargs
-    assert kwargs["input"][0] == interactions.UserInputStep(
-        content=[interactions.TextContent(text=kwargs["input"][0].content[0].text)]
-    )
+    first_step = kwargs["input"][0]
+    assert isinstance(first_step, interactions.UserInputStep)
+    assert isinstance(first_step.content[0], interactions.TextContent)
+    assert "Home Assistant" in first_step.content[0].text
     assert kwargs["input"][1] == interactions.ModelOutputStep(
         content=[interactions.TextContent(text="Ok")]
     )
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_conversation_interactions_api_error(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test Interactions SDK errors are surfaced as error intent responses."""
+    from google.genai._interactions_errors import APIConnectionError  # noqa: PLC0415
+
+    subentry = next(
+        s
+        for s in mock_config_entry.subentries.values()
+        if s.subentry_type == "conversation"
+    )
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={**subentry.data, CONF_USE_INTERACTIONS_API: True},
+    )
+    await hass.async_block_till_done()
+
+    with patch.object(
+        mock_config_entry.runtime_data.aio.interactions,
+        "create",
+        new=AsyncMock(
+            side_effect=APIConnectionError(message="network down", request=None)  # type: ignore[arg-type]
+        ),
+    ):
+        result = await conversation.async_converse(
+            hass,
+            "Hi",
+            None,
+            Context(),
+            agent_id="conversation.google_ai_conversation",
+            device_id="test_device",
+        )
+
+    assert result.response.response_type is intent.IntentResponseType.ERROR

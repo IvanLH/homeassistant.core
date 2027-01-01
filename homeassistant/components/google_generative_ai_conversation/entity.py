@@ -814,6 +814,8 @@ class GoogleGenerativeAILLMBaseEntity(Entity):
     ) -> None:
         """Generate an answer for the chat log using the Interactions API."""
         from google.genai import interactions  # noqa: PLC0415
+        from google.genai._gaos.errors import GenAiError  # noqa: PLC0415
+        from google.genai._interactions_errors import APIError as InteractionsAPIError  # noqa: PLC0415
 
         from .interactions import (  # noqa: PLC0415
             async_prepare_chat_log_attachments,
@@ -882,7 +884,7 @@ class GoogleGenerativeAILLMBaseEntity(Entity):
 
             try:
                 stream = await self._genai_client.aio.interactions.create(**request)
-            except (APIError, ClientError, ValueError) as err:
+            except (APIError, InteractionsAPIError, GenAiError, ValueError) as err:
                 raise HomeAssistantError(ERROR_GETTING_RESPONSE) from err
 
             has_tool_results = False
