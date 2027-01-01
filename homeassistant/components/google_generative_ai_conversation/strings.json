@@ -225,6 +225,23 @@
       }
     }
   },
+  "exceptions": {
+    "decision_api_error": {
+      "message": "Error communicating with the Gemini Decisions API."
+    },
+    "decision_blocked": {
+      "message": "Decision request was blocked: {reason}."
+    },
+    "file_not_allowed": {
+      "message": "Access to file {filename} is not allowed."
+    },
+    "invalid_decision_question": {
+      "message": "Invalid decision question \"{question_id}\": {reason}."
+    },
+    "invalid_decision_questions": {
+      "message": "At least one decision question must be provided."
+    }
+  },
   "selector": {
     "thinking_level": {
       "options": {
@@ -234,6 +251,34 @@
         "medium": "Medium",
         "minimal": "Minimal"
       }
+    }
+  },
+  "services": {
+    "decide": {
+      "description": "Evaluates one or more structured decision questions (boolean, choice, or rubric score) using the Gemini Decisions API.",
+      "fields": {
+        "config_entry": {
+          "description": "The Google Generative AI config entry to use.",
+          "name": "Config entry"
+        },
+        "decision_model": {
+          "description": "The Gemini Decisions model to use.",
+          "name": "Decision model"
+        },
+        "filename": {
+          "description": "Optional path(s) to local files (images, audio, video, documents) to include as input.",
+          "name": "Filename"
+        },
+        "input": {
+          "description": "The text context to evaluate.",
+          "name": "Input"
+        },
+        "questions": {
+          "description": "Mapping of question IDs to definitions with type (noul, choice, or score), instructions, and optional criteria.",
+          "name": "Questions"
+        }
+      },
+      "name": "Decide"
     }
   }
 }

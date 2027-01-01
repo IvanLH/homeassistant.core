@@ -22,11 +22,14 @@ DEFAULT_STT_PROMPT = "Transcribe the attached audio"
 
 CONF_RECOMMENDED = "recommended"
 CONF_CHAT_MODEL = "chat_model"
+CONF_DECISION_MODEL = "decision_model"
 RECOMMENDED_CHAT_MODEL = "models/gemini-3.1-flash-lite"
+RECOMMENDED_DECISION_MODEL = "models/gemini-decision-2"
 RECOMMENDED_STT_MODEL = RECOMMENDED_CHAT_MODEL
 RECOMMENDED_TTS_MODEL = "models/gemini-3.8-flash-tts"
 RECOMMENDED_IMAGE_MODEL = "models/gemini-2.5-flash-image"
 LIVE_MODEL = "models/gemini-4-live"
+SERVICE_DECIDE = "decide"
 CONF_TEMPERATURE = "temperature"
 RECOMMENDED_TEMPERATURE = 1.0
 CONF_TOP_P = "top_p"

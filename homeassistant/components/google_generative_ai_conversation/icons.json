@@ -14,5 +14,10 @@
         "default": "mdi:head-cog-outline"
       }
     }
+  },
+  "services": {
+    "decide": {
+      "service": "mdi:scale-balance"
+    }
   }
 }

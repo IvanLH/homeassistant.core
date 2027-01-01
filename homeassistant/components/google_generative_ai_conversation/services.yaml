@@ -1,0 +1,38 @@
+decide:
+  fields:
+    config_entry:
+      required: false
+      selector:
+        config_entry:
+          integration: google_generative_ai_conversation
+    input:
+      required: true
+      example: "The front porch light is on and a package was just dropped off."
+      selector:
+        text:
+          multiline: true
+    questions:
+      required: true
+      example: |
+        has_package:
+          type: noul
+          instructions: Is a package present on the porch?
+        urgency:
+          type: choice
+          instructions: How urgent is this event?
+          criteria:
+            low: Normal delivery or activity.
+            high: Immediate attention needed.
+      selector:
+        object:
+    decision_model:
+      required: false
+      default: "models/gemini-decision-2"
+      selector:
+        text:
+    filename:
+      required: false
+      example: "/config/www/porch.jpg"
+      selector:
+        text:
+          multiple: true
