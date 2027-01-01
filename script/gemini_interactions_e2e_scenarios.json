@@ -111,12 +111,18 @@
           { "type": "user_input" },
           { "type": "thought", "has_signature": true, "optional": true },
           { "type": "google_search_call", "has_signature": true },
+          { "type": "google_search_result", "has_signature": true },
           { "type": "thought", "has_signature": true, "optional": true },
           { "type": "model_output" },
           { "type": "user_input" },
           { "type": "thought", "has_signature": true, "optional": true },
           {
             "type": "google_search_call",
+            "has_signature": true,
+            "optional": true
+          },
+          {
+            "type": "google_search_result",
             "has_signature": true,
             "optional": true
           },
