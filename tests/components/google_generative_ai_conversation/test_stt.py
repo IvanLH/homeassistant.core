@@ -691,3 +691,57 @@ async def test_stt_interactions_wire_parameters(
             ],
         }
     ]
+
+
+async def test_stt_process_audio_stream_interactions_option_enabled(
+    hass: HomeAssistant,
+    mock_genai_client: AsyncMock,
+) -> None:
+    """Test general STT model uses unified Interactions path when option is enabled."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN, data={CONF_API_KEY: "bla"}, version=2, minor_version=1
+    )
+    config_entry.add_to_hass(hass)
+    config_entry.runtime_data = mock_genai_client
+
+    sub_entry = ConfigSubentry(
+        data={
+            CONF_CHAT_MODEL: TEST_CHAT_MODEL,
+            CONF_PROMPT: TEST_PROMPT,
+            "use_interactions_api": True,
+        },
+        subentry_type="stt",
+        title="Google AI STT",
+        unique_id=None,
+    )
+    hass.config_entries.async_add_subentry(config_entry, sub_entry)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    entity = hass.data[stt.DOMAIN].get_entity("stt.google_ai_stt")
+    metadata = stt.SpeechMetadata(
+        language="en-US",
+        format=stt.AudioFormats.OGG,
+        codec=stt.AudioCodecs.OPUS,
+        bit_rate=stt.AudioBitRates.BITRATE_16,
+        sample_rate=stt.AudioSampleRates.SAMPLERATE_16000,
+        channel=stt.AudioChannels.CHANNEL_MONO,
+    )
+    result = await entity.async_process_audio_stream(
+        metadata, _async_get_audio_stream(b"test_audio_bytes")
+    )
+
+    assert result.result == stt.SpeechResultState.SUCCESS
+    assert result.text == "This is a test transcription."
+    mock_genai_client.aio.models.generate_content.assert_not_called()
+    mock_genai_client.aio.interactions.create.assert_called_once()
+    call_kwargs = mock_genai_client.aio.interactions.create.call_args.kwargs
+    assert call_kwargs["model"] == TEST_CHAT_MODEL
+    assert call_kwargs["store"] is False
+    assert call_kwargs["stream"] is False
+    assert "safety_settings" in call_kwargs
+    text_part, audio_part = call_kwargs["input"]
+    assert isinstance(text_part, interactions.TextContent)
+    assert TEST_PROMPT in text_part.text
+    assert isinstance(audio_part, interactions.AudioContent)
+    assert audio_part.mime_type == "audio/ogg"

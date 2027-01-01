@@ -142,6 +142,11 @@ def build_interaction_request(
         interactions.ResponseFormat | Sequence[interactions.ResponseFormat] | None
     ) = None,
     default_max_tokens: int | None = None,
+    speech_config: Sequence[interactions.SpeechConfig]
+    | Sequence[dict[str, Any]]
+    | None = None,
+    transcription_config: interactions.TranscriptionConfigParam | None = None,
+    include_safety_settings: bool = True,
     stream: bool = True,
 ) -> dict[str, Any]:
     """Build the request dictionary for a Gemini Interactions API call.
@@ -155,8 +160,10 @@ def build_interaction_request(
         "input": input_content,
         "stream": stream,
         "store": False,
-        "safety_settings": format_safety_settings(options),
     }
+
+    if include_safety_settings:
+        request["safety_settings"] = format_safety_settings(options)
 
     if system_instruction:
         request["system_instruction"] = system_instruction
@@ -167,35 +174,43 @@ def build_interaction_request(
     if response_format:
         request["response_format"] = response_format
 
-    generation_config: dict[str, Any] = {
-        "max_output_tokens": options.get(
+    generation_config: dict[str, Any] = {}
+
+    if transcription_config is not None:
+        generation_config["transcription_config"] = transcription_config
+    elif speech_config is not None:
+        if supports_custom_sampling(model):
+            generation_config["temperature"] = options.get(
+                CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
+            )
+        generation_config["speech_config"] = speech_config
+    else:
+        generation_config["max_output_tokens"] = options.get(
             CONF_MAX_TOKENS,
             default_max_tokens
             if default_max_tokens is not None
             else RECOMMENDED_MAX_TOKENS,
-        ),
-    }
+        )
+        if supports_custom_sampling(model):
+            generation_config["temperature"] = options.get(
+                CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
+            )
+            generation_config["top_p"] = options.get(CONF_TOP_P, RECOMMENDED_TOP_P)
 
-    if supports_custom_sampling(model):
-        generation_config["temperature"] = options.get(
-            CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
-        )
-        generation_config["top_p"] = options.get(CONF_TOP_P, RECOMMENDED_TOP_P)
-
-    if (
-        thinking_level := resolve_thinking_level(
-            model, options.get(CONF_THINKING_LEVEL, RECOMMENDED_THINKING_LEVEL)
-        )
-    ) is not None:
-        generation_config["thinking_level"] = thinking_level
-    elif (
-        options.get(CONF_THINKING_BUDGET, RECOMMENDED_THINKING_BUDGET)
-        != RECOMMENDED_THINKING_BUDGET
-    ):
-        LOGGER.debug(
-            "Ignoring thinking_budget for %s: not supported by Interactions API",
-            model,
-        )
+        if (
+            thinking_level := resolve_thinking_level(
+                model, options.get(CONF_THINKING_LEVEL, RECOMMENDED_THINKING_LEVEL)
+            )
+        ) is not None:
+            generation_config["thinking_level"] = thinking_level
+        elif (
+            options.get(CONF_THINKING_BUDGET, RECOMMENDED_THINKING_BUDGET)
+            != RECOMMENDED_THINKING_BUDGET
+        ):
+            LOGGER.debug(
+                "Ignoring thinking_budget for %s: not supported by Interactions API",
+                model,
+            )
 
     request["generation_config"] = generation_config
 

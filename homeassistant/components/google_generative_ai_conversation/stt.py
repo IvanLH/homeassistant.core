@@ -18,7 +18,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import GoogleGenerativeAIConfigEntry
-from .const import CONF_CHAT_MODEL, DEFAULT_STT_PROMPT, LOGGER, RECOMMENDED_STT_MODEL
+from .const import (
+    CONF_CHAT_MODEL,
+    CONF_USE_INTERACTIONS_API,
+    DEFAULT_STT_PROMPT,
+    LOGGER,
+    RECOMMENDED_STT_MODEL,
+    RECOMMENDED_USE_INTERACTIONS_API,
+)
 from .entity import GoogleGenerativeAILLMBaseEntity, TokenUsage
 from .helpers import convert_to_wav
 
@@ -253,7 +260,9 @@ class GoogleGenerativeAISttEntity(
 
         model = self.subentry.data.get(CONF_CHAT_MODEL, RECOMMENDED_STT_MODEL)
 
-        if _model_requires_interactions_api(model):
+        if _model_requires_interactions_api(model) or self.subentry.data.get(
+            CONF_USE_INTERACTIONS_API, RECOMMENDED_USE_INTERACTIONS_API
+        ):
             return await self._async_transcribe_via_interactions(
                 model, audio_data, metadata
             )
@@ -316,46 +325,65 @@ class GoogleGenerativeAISttEntity(
         audio_data: bytes,
         metadata: stt.SpeechMetadata,
     ) -> stt.SpeechResult:
-        """Transcribe audio through the Interactions API.
+        """Transcribe audio through the Interactions API."""
+        from google.genai import interactions  # noqa: PLC0415
 
-        Used for models only served this way (not generateContent), like
-        gemini-3.5-transcribe. This API doesn't accept a system prompt or
-        sampling/safety options, so those are skipped.
-        """
-        if self.subentry.data.get(CONF_PROMPT):
-            LOGGER.debug("Ignoring configured STT prompt: not supported by %s", model)
+        from .interactions import build_interaction_request, format_audio_content  # noqa: PLC0415
 
-        audio_content: AudioContentParam = {
-            "type": "audio",
-            "data": io.BytesIO(audio_data),
-            "mime_type": cast(AudioContentMimeType, f"audio/{metadata.format.value}"),
-        }
-        transcription_config: TranscriptionConfigParam = {}
-        if metadata.language:
-            transcription_config["language_codes"] = [metadata.language]
+        mime_type = f"audio/{metadata.format.value}"
+        if _model_requires_interactions_api(model):
+            if self.subentry.data.get(CONF_PROMPT):
+                LOGGER.debug(
+                    "Ignoring configured STT prompt: not supported by %s", model
+                )
+            audio_content: AudioContentParam = {
+                "type": "audio",
+                "data": io.BytesIO(audio_data),
+                "mime_type": cast(AudioContentMimeType, mime_type),
+            }
+            transcription_config: TranscriptionConfigParam = {}
+            if metadata.language:
+                transcription_config["language_codes"] = [metadata.language]
+            request = build_interaction_request(
+                model=model,
+                input_content=[audio_content],
+                transcription_config=transcription_config,
+                include_safety_settings=False,
+                stream=False,
+            )
+        else:
+            prompt = self.subentry.data.get(CONF_PROMPT, DEFAULT_STT_PROMPT)
+            if metadata.language:
+                prompt = (
+                    f"{prompt}\n"
+                    f"The spoken language is {metadata.language}. "
+                    f"Transcribe in that language."
+                )
+            input_content: list[interactions.Content] = [
+                interactions.TextContent(text=prompt),
+                format_audio_content(data=audio_data, mime_type=mime_type),
+            ]
+            request = build_interaction_request(
+                model=model,
+                input_content=input_content,
+                options=self.subentry.data,
+                stream=False,
+            )
 
         try:
-            interaction = await self._genai_client.aio.interactions.create(
-                model=model,
-                store=False,
-                stream=False,
-                input=[audio_content],
-                generation_config={"transcription_config": transcription_config},
-            )
+            interaction = await self._genai_client.aio.interactions.create(**request)
         except Exception as err:  # noqa: BLE001
             # This API has no public exception type to catch narrowly.
             LOGGER.error("Error during STT: %s", err)
             return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
 
-        # mypy can't narrow create()'s return type here (an SDK typing gap);
-        # the streaming variant can't happen since stream=False.
-        if (usage := interaction.usage) is not None:  # type: ignore[union-attr]
+        if (usage := interaction.usage) is not None:
             self._async_report_usage(TokenUsage.from_interaction_usage(usage))
 
-        output_text = interaction.output_text  # type: ignore[union-attr]
+        output_text = interaction.output_text
         if output_text:
             return stt.SpeechResult(output_text, stt.SpeechResultState.SUCCESS)
 
-        status = interaction.status  # type: ignore[union-attr]
+        status = interaction.status
         LOGGER.error("STT response contained no text (status=%s)", status)
         return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
