@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Se
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from google.genai import interactions
 from google.genai._gaos.errors import GenAiError
@@ -545,15 +545,9 @@ async def transform_interactions_stream(
             usage_callback(TokenUsage.from_interaction_usage(last_usage))
 
 
-def _validate_tool_results(value: Any) -> Any:
-    """Recursively convert non-JSON-serializable types."""
-    if isinstance(value, (dt.time, dt.date)):
-        return value.isoformat()
-    if isinstance(value, list):
-        return [_validate_tool_results(item) for item in value]
-    if isinstance(value, dict):
-        return {k: _validate_tool_results(v) for k, v in value.items()}
-    return value
+def _encode_base64_data(data: bytes | str) -> str:
+    """Encode raw bytes to ASCII base64, passing through pre-encoded strings."""
+    return base64.b64encode(data).decode("ascii") if isinstance(data, bytes) else data
 
 
 def format_image_content(
@@ -565,31 +559,30 @@ def format_image_content(
     resolution: str | None = None,
 ) -> interactions.ImageContent:
     """Format image content for the Gemini Interactions API."""
+    if file is not None and uri is not None:
+        raise ValueError("Cannot provide both file and uri for image content")
+
     effective_uri = file.uri if file is not None else uri
     effective_mime_type = (file.mime_type if file is not None else None) or mime_type
 
-    if effective_uri is not None and data is not None:
+    if effective_uri and data:
         raise ValueError("Cannot provide both uri/file and data for image content")
-    if effective_uri is None and data is None:
+    if not effective_uri and not data:
         raise ValueError("Must provide either uri, file, or data for image content")
 
-    b64_data: str | None = None
-    if data is not None:
-        b64_data = (
-            base64.b64encode(data).decode("ascii") if isinstance(data, bytes) else data
+    kwargs: dict[str, Any] = {"type": "image"}
+    if effective_uri:
+        kwargs["uri"] = effective_uri
+    if data:
+        kwargs["data"] = _encode_base64_data(data)
+    if effective_mime_type is not None:
+        kwargs["mime_type"] = cast(
+            interactions.ImageContentMimeType, effective_mime_type
         )
+    if resolution is not None:
+        kwargs["resolution"] = cast(interactions.MediaResolution, resolution)
 
-    return interactions.ImageContent(
-        type="image",
-        uri=effective_uri,
-        data=b64_data,
-        mime_type=cast(interactions.ImageContentMimeType, effective_mime_type)
-        if effective_mime_type is not None
-        else None,
-        resolution=cast(interactions.MediaResolution, resolution)
-        if resolution is not None
-        else None,
-    )
+    return interactions.ImageContent(**kwargs)
 
 
 def format_audio_content(
@@ -601,44 +594,44 @@ def format_audio_content(
     sample_rate: int | None = None,
 ) -> interactions.AudioContent:
     """Format audio content for the Gemini Interactions API."""
-    if uri is not None and data is not None:
+    if uri and data:
         raise ValueError("Cannot provide both uri and data for audio content")
-    if uri is None and data is None:
-        raise ValueError("Either uri or data must be provided")
+    if not uri and not data:
+        raise ValueError("Must provide either uri or data for audio content")
 
-    b64_data: str | None = None
-    if data is not None:
-        b64_data = (
-            base64.b64encode(data).decode("ascii") if isinstance(data, bytes) else data
-        )
+    kwargs: dict[str, Any] = {"type": "audio"}
+    if uri:
+        kwargs["uri"] = uri
+    if data:
+        kwargs["data"] = _encode_base64_data(data)
+    if mime_type is not None:
+        kwargs["mime_type"] = cast(interactions.AudioContentMimeType, mime_type)
+    if channels is not None:
+        kwargs["channels"] = channels
+    if sample_rate is not None:
+        kwargs["sample_rate"] = sample_rate
 
-    return interactions.AudioContent(
-        type="audio",
-        uri=uri,
-        data=b64_data,
-        mime_type=cast(interactions.AudioContentMimeType, mime_type)
-        if mime_type is not None
-        else None,
-        channels=channels,
-        sample_rate=sample_rate,
-    )
+    return interactions.AudioContent(**kwargs)
 
 
 def format_image_response_format(
     *,
-    mime_type: Literal["image/jpeg"] | None = None,
+    mime_type: interactions.ImageResponseFormatMimeType | None = None,
     aspect_ratio: interactions.ImageResponseFormatAspectRatio | None = None,
     image_size: interactions.ImageResponseFormatImageSize | None = None,
     delivery: interactions.ImageResponseFormatDelivery | None = None,
 ) -> interactions.ImageResponseFormat:
     """Format image output response_format for the Gemini Interactions API."""
-    return interactions.ImageResponseFormat(
-        type="image",
-        mime_type=mime_type,
-        aspect_ratio=aspect_ratio,
-        image_size=image_size,
-        delivery=delivery,
-    )
+    kwargs: dict[str, Any] = {"type": "image"}
+    if mime_type is not None:
+        kwargs["mime_type"] = mime_type
+    if aspect_ratio is not None:
+        kwargs["aspect_ratio"] = aspect_ratio
+    if image_size is not None:
+        kwargs["image_size"] = image_size
+    if delivery is not None:
+        kwargs["delivery"] = delivery
+    return interactions.ImageResponseFormat(**kwargs)
 
 
 def format_audio_response_format(
@@ -649,79 +642,90 @@ def format_audio_response_format(
     bit_rate: int | None = None,
 ) -> interactions.AudioResponseFormat:
     """Format audio output response_format for the Gemini Interactions API."""
-    return interactions.AudioResponseFormat(
-        type="audio",
-        mime_type=mime_type,
-        delivery=delivery,
-        sample_rate=sample_rate,
-        bit_rate=bit_rate,
+    kwargs: dict[str, Any] = {"type": "audio"}
+    if mime_type is not None:
+        kwargs["mime_type"] = mime_type
+    if delivery is not None:
+        kwargs["delivery"] = delivery
+    if sample_rate is not None:
+        kwargs["sample_rate"] = sample_rate
+    if bit_rate is not None:
+        kwargs["bit_rate"] = bit_rate
+    return interactions.AudioResponseFormat(**kwargs)
+
+
+def _extract_output_media(
+    interaction: interactions.Interaction,
+    *,
+    top_level: interactions.ImageContent | interactions.AudioContent | None,
+    content_type: type[interactions.ImageContent | interactions.AudioContent],
+    default_mime: str,
+    label: str,
+) -> tuple[bytes, str]:
+    """Extract raw media bytes and MIME type from an Interaction."""
+    saw_uri_only = False
+    if top_level is not None:
+        if top_level.data:
+            return (
+                base64.b64decode(top_level.data, validate=True),
+                top_level.mime_type or default_mime,
+            )
+        if top_level.uri:
+            saw_uri_only = True
+
+    candidates = (
+        part
+        for step in (interaction.steps or ())
+        if isinstance(step, interactions.ModelOutputStep) and step.content
+        for part in step.content
+        if isinstance(part, content_type)
     )
+    for part in candidates:
+        if part.data:
+            return (
+                base64.b64decode(part.data, validate=True),
+                part.mime_type or default_mime,
+            )
+        if part.uri:
+            saw_uri_only = True
+
+    if saw_uri_only:
+        raise ValueError(f"Interaction returned a URI-only {label} without data")
+    raise ValueError(f"Interaction did not contain {label}")
 
 
 def extract_output_image(
     interaction: interactions.Interaction,
 ) -> tuple[bytes, str]:
     """Extract raw image bytes and MIME type from an Interaction."""
-    if (
-        interaction.output_image is not None
-        and interaction.output_image.data is not None
-    ):
-        return (
-            base64.b64decode(interaction.output_image.data),
-            interaction.output_image.mime_type or "image/jpeg",
-        )
-
-    if interaction.steps:
-        for step in interaction.steps:
-            if isinstance(step, interactions.ModelOutputStep) and step.content:
-                for content_part in step.content:
-                    if (
-                        isinstance(content_part, interactions.ImageContent)
-                        and content_part.data is not None
-                    ):
-                        return (
-                            base64.b64decode(content_part.data),
-                            content_part.mime_type or "image/jpeg",
-                        )
-
-    raise ValueError("Interaction did not contain an output image")
+    return _extract_output_media(
+        interaction,
+        top_level=interaction.output_image,
+        content_type=interactions.ImageContent,
+        default_mime="image/jpeg",
+        label="output image",
+    )
 
 
 def extract_output_audio(
     interaction: interactions.Interaction,
 ) -> tuple[bytes, str]:
     """Extract raw audio bytes and MIME type from an Interaction."""
-    if (
-        interaction.output_audio is not None
-        and interaction.output_audio.data is not None
-    ):
-        return (
-            base64.b64decode(interaction.output_audio.data),
-            interaction.output_audio.mime_type or "audio/wav",
-        )
-
-    if interaction.steps:
-        for step in interaction.steps:
-            if isinstance(step, interactions.ModelOutputStep) and step.content:
-                for content_part in step.content:
-                    if (
-                        isinstance(content_part, interactions.AudioContent)
-                        and content_part.data is not None
-                    ):
-                        return (
-                            base64.b64decode(content_part.data),
-                            content_part.mime_type or "audio/wav",
-                        )
-
-    raise ValueError("Interaction did not contain output audio")
+    return _extract_output_media(
+        interaction,
+        top_level=interaction.output_audio,
+        content_type=interactions.AudioContent,
+        default_mime="audio/wav",
+        label="output audio",
+    )
 
 
 def _read_attachment_file(path: Path) -> bytes:
     """Read attachment bytes from disk, failing fast if missing or unreadable."""
-    if not path.exists():
-        raise HomeAssistantError(f"Attachment file not found: {path}")
     try:
         return path.read_bytes()
+    except FileNotFoundError as err:
+        raise HomeAssistantError(f"Attachment file not found: {path}") from err
     except OSError as err:
         raise HomeAssistantError(
             f"Error reading attachment file {path}: {err}"
@@ -733,26 +737,38 @@ def _format_attachment_content(
     mime_type: str,
 ) -> interactions.Content:
     """Format raw attachment data into the appropriate Interactions Content part."""
-    b64_data = base64.b64encode(raw_data).decode("ascii")
+    normalized_mime = mime_type.split(";", 1)[0].strip().lower()
 
-    if mime_type.startswith("image/"):
-        return format_image_content(data=raw_data, mime_type=mime_type)
+    if normalized_mime.startswith("image/"):
+        return format_image_content(data=raw_data, mime_type=normalized_mime)
 
-    if mime_type.startswith("audio/"):
-        return format_audio_content(data=b64_data, mime_type=mime_type)
+    if normalized_mime.startswith("audio/"):
+        return format_audio_content(data=raw_data, mime_type=normalized_mime)
 
-    if mime_type.startswith("video/"):
-        return interactions.VideoContent(data=b64_data, mime_type=cast(Any, mime_type))
-
-    if mime_type in ("application/pdf", "text/csv"):
-        return interactions.DocumentContent(
-            data=b64_data, mime_type=cast(Any, mime_type)
+    if normalized_mime.startswith("video/"):
+        return interactions.VideoContent(
+            data=_encode_base64_data(raw_data),
+            mime_type=cast(Any, normalized_mime),
         )
 
-    if mime_type.startswith("text/"):
+    if normalized_mime in ("application/pdf", "text/csv"):
+        return interactions.DocumentContent(
+            data=_encode_base64_data(raw_data),
+            mime_type=cast(Any, normalized_mime),
+        )
+
+    if normalized_mime.startswith("text/"):
         return interactions.TextContent(text=raw_data.decode("utf-8", errors="replace"))
 
     raise HomeAssistantError(f"Unsupported attachment type: {mime_type}")
+
+
+def _read_and_format_attachment(
+    path: Path,
+    mime_type: str,
+) -> interactions.Content:
+    """Read and encode an attachment file in an executor thread."""
+    return _format_attachment_content(_read_attachment_file(path), mime_type)
 
 
 async def async_prepare_attachment_for_interactions(
@@ -760,16 +776,17 @@ async def async_prepare_attachment_for_interactions(
     attachment: conversation.Attachment,
 ) -> interactions.Content:
     """Prepare a single conversation attachment asynchronously for Interactions API."""
-    raw_data = await hass.async_add_executor_job(_read_attachment_file, attachment.path)
-    return _format_attachment_content(raw_data, attachment.mime_type)
+    return await hass.async_add_executor_job(
+        _read_and_format_attachment, attachment.path, attachment.mime_type
+    )
 
 
 async def async_prepare_chat_log_attachments(
     hass: HomeAssistant,
     chat_log: conversation.ChatLog,
-) -> dict[str, interactions.Content]:
+) -> dict[str | Path, interactions.Content]:
     """Prepare all attachments in a chat log asynchronously for Interactions API."""
-    prepared: dict[str, interactions.Content] = {}
+    prepared: dict[str | Path, interactions.Content] = {}
     for content in chat_log.content:
         if isinstance(content, conversation.UserContent) and content.attachments:
             for attachment in content.attachments:
@@ -793,9 +810,9 @@ def _convert_user_content_step(
         for attachment in content.attachments:
             cached_part: interactions.Content | None = None
             if attachment_cache is not None:
-                cached_part = attachment_cache.get(
-                    attachment.media_content_id
-                ) or attachment_cache.get(attachment.path)
+                cached_part = attachment_cache.get(attachment.media_content_id)
+                if cached_part is None:
+                    cached_part = attachment_cache.get(attachment.path)
 
             if cached_part is not None:
                 step_content.append(cached_part)
