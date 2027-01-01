@@ -281,10 +281,6 @@ class _StreamState:
     current_tool_args_str: str = ""
     current_tool_args_dict: dict[str, Any] | None = None
 
-    current_search_call_id: str | None = None
-    current_search_queries: list[str] | None = None
-    current_search_signature: str | None = None
-
     in_thought: bool = False
     current_thought_start: int = 0
     current_thought_length: int = 0
@@ -341,16 +337,6 @@ def _handle_step_start(step: interactions.Step, state: _StreamState) -> None:
             state.current_tool_args_dict = (
                 args if isinstance(args, dict) and args else None
             )
-        case interactions.GoogleSearchCallStep(
-            id=call_id, signature=sig, arguments=args
-        ):
-            state.current_search_call_id = call_id
-            state.current_search_signature = sig or None
-            state.current_search_queries = (
-                list(args.queries)
-                if args is not None and args.queries is not None
-                else None
-            )
         case interactions.ThoughtStep(signature=sig):
             state.in_thought = True
             state.current_thought_start = state.thinking_content_index
@@ -389,12 +375,6 @@ def _handle_step_delta(
                 state.current_thought_length = 0
             state.current_thought_signature = sig
 
-        case interactions.GoogleSearchCallDelta(signature=sig, arguments=args):
-            if sig:
-                state.current_search_signature = sig
-            if args is not None and args.queries is not None:
-                state.current_search_queries = list(args.queries)
-
         case interactions.ArgumentsDelta(arguments=args) if args:
             state.current_tool_args_str += args
 
@@ -431,42 +411,37 @@ def _handle_step_stop(
         state.tool_call_index += 1
         return delta
 
-    if state.current_search_call_id:
-        search_delta: conversation.AssistantContentDeltaDict = {
-            "tool_calls": [
-                llm.ToolInput(
-                    tool_name="google_search",
-                    tool_args={"queries": state.current_search_queries or []},
-                    id=state.current_search_call_id,
-                    external=True,
-                )
-            ]
-        }
-        if state.current_search_signature:
-            state.part_details.append(
-                PartDetails(
-                    part_type="google_search_call",
-                    index=state.tool_call_index,
-                    length=0,
-                    thought_signature=state.current_search_signature,
-                )
-            )
-        state.current_search_call_id = None
-        state.current_search_queries = None
-        state.current_search_signature = None
-        state.tool_call_index += 1
-        return search_delta
-
     if state.current_native_step is not None:
+        step_data = state.current_native_step
+        state.current_native_step = None
         state.part_details.append(
             PartDetails(
                 part_type="native_step",
                 index=state.tool_call_index,
                 length=0,
-                native_step=state.current_native_step,
+                native_step=step_data,
             )
         )
-        state.current_native_step = None
+        if step_data.get("type") == "google_search_call" and (
+            call_id := step_data.get("id")
+        ):
+            args = step_data.get("arguments")
+            queries = (
+                list(args["queries"])
+                if isinstance(args, dict) and args.get("queries") is not None
+                else []
+            )
+            state.tool_call_index += 1
+            return {
+                "tool_calls": [
+                    llm.ToolInput(
+                        tool_name="google_search",
+                        tool_args={"queries": queries},
+                        id=call_id,
+                        external=True,
+                    )
+                ]
+            }
 
     return None
 

@@ -585,10 +585,15 @@ async def test_transform_interactions_stream_google_search() -> None:
             "native": ContentDetails(
                 part_details=[
                     PartDetails(
-                        part_type="google_search_call",
+                        part_type="native_step",
                         index=0,
                         length=0,
-                        thought_signature="gs-sig",
+                        native_step={
+                            "type": "google_search_call",
+                            "id": "search_1",
+                            "arguments": {"queries": ["home assistant"]},
+                            "signature": "gs-sig",
+                        },
                     )
                 ]
             )
@@ -944,10 +949,20 @@ async def test_transform_interactions_stream_gemini_3_flash_google_search(
     assert assistant_content.native == ContentDetails(
         part_details=[
             PartDetails(
-                part_type="google_search_call",
+                part_type="native_step",
                 index=0,
                 length=0,
-                thought_signature=search_sig,
+                native_step={
+                    "type": "google_search_call",
+                    "id": "call_491782",
+                    "arguments": {
+                        "queries": [
+                            "Super Bowl LX 2026 winner",
+                            "Super Bowl LX date location",
+                        ]
+                    },
+                    "signature": search_sig,
+                },
             ),
             PartDetails(
                 part_type="native_step",
@@ -1080,10 +1095,15 @@ async def test_transform_interactions_stream_multi_search_and_thought(
                 thought_signature=sig_t1,
             ),
             PartDetails(
-                part_type="google_search_call",
+                part_type="native_step",
                 index=0,
                 length=0,
-                thought_signature=sig_s1,
+                native_step={
+                    "type": "google_search_call",
+                    "id": "search_1",
+                    "arguments": {"queries": ["query 1"]},
+                    "signature": sig_s1,
+                },
             ),
             PartDetails(
                 part_type="thought",
@@ -1092,10 +1112,15 @@ async def test_transform_interactions_stream_multi_search_and_thought(
                 thought_signature=sig_t2,
             ),
             PartDetails(
-                part_type="google_search_call",
+                part_type="native_step",
                 index=1,
                 length=0,
-                thought_signature=sig_s2,
+                native_step={
+                    "type": "google_search_call",
+                    "id": "search_2",
+                    "arguments": {"queries": ["query 2"]},
+                    "signature": sig_s2,
+                },
             ),
         ]
     )
