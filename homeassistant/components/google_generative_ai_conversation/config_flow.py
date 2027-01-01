@@ -463,13 +463,19 @@ async def google_generative_ai_config_option_schema(
         "field": CONF_RECOMMENDED,
         "value": False,
     }
+    supports_interactions_api = subentry_type in ("conversation", "ai_task_data")
     not_interactions_api: FieldCondition = {
         "field": CONF_USE_INTERACTIONS_API,
         "operator": ConditionOperator.NOT_EQ,
         "value": True,
     }
-    schema.update(
-        {
+    non_iapi_visibility: FieldCondition | list[FieldCondition] = (
+        [not_recommended, not_interactions_api]
+        if supports_interactions_api
+        else not_recommended
+    )
+    if supports_interactions_api:
+        schema[
             data_entry_flow.Optional(
                 CONF_USE_INTERACTIONS_API,
                 description={
@@ -477,7 +483,10 @@ async def google_generative_ai_config_option_schema(
                 },
                 default=RECOMMENDED_USE_INTERACTIONS_API,
                 visible=not_recommended,
-            ): bool,
+            )
+        ] = bool
+    schema.update(
+        {
             data_entry_flow.Optional(
                 CONF_CHAT_MODEL,
                 description={"suggested_value": options.get(CONF_CHAT_MODEL)},
@@ -508,7 +517,7 @@ async def google_generative_ai_config_option_schema(
                     CONF_TOP_K,
                     description={"suggested_value": options.get(CONF_TOP_K)},
                     default=RECOMMENDED_TOP_K,
-                    visible=[not_recommended, not_interactions_api],
+                    visible=non_iapi_visibility,
                 ): int,
                 data_entry_flow.Optional(
                     CONF_MAX_TOKENS,
@@ -520,7 +529,7 @@ async def google_generative_ai_config_option_schema(
                     CONF_THINKING_BUDGET,
                     description={"suggested_value": options.get(CONF_THINKING_BUDGET)},
                     default=RECOMMENDED_THINKING_BUDGET,
-                    visible=[not_recommended, not_interactions_api],
+                    visible=non_iapi_visibility,
                 ): probatio.All(
                     NumberSelector(
                         NumberSelectorConfig(
