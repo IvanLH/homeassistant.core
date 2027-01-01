@@ -2143,7 +2143,9 @@ def test_format_audio_content_inline_bytes() -> None:
     with pytest.raises(ValueError, match="Cannot provide both"):
         format_audio_content(uri="https://example.com/a.wav", data=b"bytes")
 
-    with pytest.raises(ValueError, match="Either uri or data must be provided"):
+    with pytest.raises(
+        ValueError, match="Must provide either uri or data for audio content"
+    ):
         format_audio_content()
 
 
@@ -2553,3 +2555,66 @@ async def test_async_prepare_attachment_for_interactions(
     content = await async_prepare_attachment_for_interactions(hass, attachment)
     assert isinstance(content, interactions.ImageContent)
     assert content.data == base64.b64encode(b"single_image_data").decode("ascii")
+
+
+def test_format_image_response_format_png_and_omits_none() -> None:
+    """Test PNG mime_type is accepted and None optional fields are omitted."""
+    fmt = format_image_response_format(mime_type="image/png")
+    assert fmt.mime_type == "image/png"
+    assert "delivery" not in fmt.model_fields_set
+
+
+def test_extract_output_uri_only_and_invalid_base64() -> None:
+    """Test URI-only output errors clearly and invalid base64 is rejected."""
+    uri_img = interactions.Interaction.model_construct(
+        output_image=interactions.ImageContent(
+            type="image", uri="https://example.com/out.png", mime_type="image/png"
+        ),
+        steps=[],
+    )
+    with pytest.raises(ValueError, match="URI-only output image"):
+        extract_output_image(uri_img)
+
+    uri_audio = interactions.Interaction.model_construct(
+        output_audio=interactions.AudioContent(
+            type="audio", uri="https://example.com/out.wav", mime_type="audio/wav"
+        ),
+        steps=[],
+    )
+    with pytest.raises(ValueError, match="URI-only output audio"):
+        extract_output_audio(uri_audio)
+
+    bad_img = interactions.Interaction.model_construct(
+        output_image=interactions.ImageContent(
+            type="image", data="not-valid-base64!!!", mime_type="image/jpeg"
+        ),
+        steps=[],
+    )
+    with pytest.raises(ValueError, match="Only base64 data is allowed"):
+        extract_output_image(bad_img)
+
+
+async def test_attachment_mime_normalization_and_empty_user_content(
+    hass: HomeAssistant,
+    tmp_path: Path,
+) -> None:
+    """Test MIME parameter/case normalization and empty UserContent with attachment."""
+    csv_file = tmp_path / "data.csv"
+    csv_file.write_bytes(b"a,b\n1,2\n")
+    attachment = conversation.Attachment(
+        media_content_id="csv_1",
+        mime_type="TEXT/CSV; charset=utf-8",
+        path=csv_file,
+    )
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="", attachments=[attachment])
+    )
+    prepared = await async_prepare_chat_log_attachments(hass, chat_log)
+    assert isinstance(prepared["csv_1"], interactions.DocumentContent)
+    assert prepared["csv_1"].mime_type == "text/csv"
+
+    steps = convert_chat_log_to_interactions_steps(
+        chat_log, prepared_attachments=prepared
+    )
+    assert steps == [interactions.UserInputStep(content=[prepared["csv_1"]])]
