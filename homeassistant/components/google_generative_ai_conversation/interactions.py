@@ -1,18 +1,22 @@
 """Interactions API support for the Google Generative AI Conversation integration."""
 
+import base64
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
-from typing import Any, cast
+from pathlib import Path
+from typing import Any, Literal, cast
 
 from google.genai import interactions
 from google.genai._gaos.errors import GenAiError
 from google.genai._interactions_errors import APIError as InteractionsAPIError
 from google.genai.errors import APIError
+from google.genai.types import File
 import probatio
 from pydantic import TypeAdapter
 
 from homeassistant.components import conversation
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 
@@ -541,12 +545,275 @@ async def transform_interactions_stream(
             usage_callback(TokenUsage.from_interaction_usage(last_usage))
 
 
+def _validate_tool_results(value: Any) -> Any:
+    """Recursively convert non-JSON-serializable types."""
+    if isinstance(value, (dt.time, dt.date)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return [_validate_tool_results(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _validate_tool_results(v) for k, v in value.items()}
+    return value
+
+
+def format_image_content(
+    *,
+    uri: str | None = None,
+    data: bytes | str | None = None,
+    file: File | None = None,
+    mime_type: str | None = None,
+    resolution: str | None = None,
+) -> interactions.ImageContent:
+    """Format image content for the Gemini Interactions API."""
+    effective_uri = file.uri if file is not None else uri
+    effective_mime_type = (file.mime_type if file is not None else None) or mime_type
+
+    if effective_uri is not None and data is not None:
+        raise ValueError("Cannot provide both uri/file and data for image content")
+    if effective_uri is None and data is None:
+        raise ValueError("Must provide either uri, file, or data for image content")
+
+    b64_data: str | None = None
+    if data is not None:
+        b64_data = (
+            base64.b64encode(data).decode("ascii") if isinstance(data, bytes) else data
+        )
+
+    return interactions.ImageContent(
+        type="image",
+        uri=effective_uri,
+        data=b64_data,
+        mime_type=cast(interactions.ImageContentMimeType, effective_mime_type)
+        if effective_mime_type is not None
+        else None,
+        resolution=cast(interactions.MediaResolution, resolution)
+        if resolution is not None
+        else None,
+    )
+
+
+def format_audio_content(
+    *,
+    data: bytes | str | None = None,
+    uri: str | None = None,
+    mime_type: interactions.AudioContentMimeType | str | None = None,
+    channels: int | None = None,
+    sample_rate: int | None = None,
+) -> interactions.AudioContent:
+    """Format audio content for the Gemini Interactions API."""
+    if uri is not None and data is not None:
+        raise ValueError("Cannot provide both uri and data for audio content")
+    if uri is None and data is None:
+        raise ValueError("Either uri or data must be provided")
+
+    b64_data: str | None = None
+    if data is not None:
+        b64_data = (
+            base64.b64encode(data).decode("ascii") if isinstance(data, bytes) else data
+        )
+
+    return interactions.AudioContent(
+        type="audio",
+        uri=uri,
+        data=b64_data,
+        mime_type=cast(interactions.AudioContentMimeType, mime_type)
+        if mime_type is not None
+        else None,
+        channels=channels,
+        sample_rate=sample_rate,
+    )
+
+
+def format_image_response_format(
+    *,
+    mime_type: Literal["image/jpeg"] | None = None,
+    aspect_ratio: interactions.ImageResponseFormatAspectRatio | None = None,
+    image_size: interactions.ImageResponseFormatImageSize | None = None,
+    delivery: interactions.ImageResponseFormatDelivery | None = None,
+) -> interactions.ImageResponseFormat:
+    """Format image output response_format for the Gemini Interactions API."""
+    return interactions.ImageResponseFormat(
+        type="image",
+        mime_type=mime_type,
+        aspect_ratio=aspect_ratio,
+        image_size=image_size,
+        delivery=delivery,
+    )
+
+
+def format_audio_response_format(
+    *,
+    mime_type: interactions.AudioResponseFormatMimeType | None = None,
+    delivery: interactions.AudioResponseFormatDelivery | None = None,
+    sample_rate: int | None = None,
+    bit_rate: int | None = None,
+) -> interactions.AudioResponseFormat:
+    """Format audio output response_format for the Gemini Interactions API."""
+    return interactions.AudioResponseFormat(
+        type="audio",
+        mime_type=mime_type,
+        delivery=delivery,
+        sample_rate=sample_rate,
+        bit_rate=bit_rate,
+    )
+
+
+def extract_output_image(
+    interaction: interactions.Interaction,
+) -> tuple[bytes, str]:
+    """Extract raw image bytes and MIME type from an Interaction."""
+    if (
+        interaction.output_image is not None
+        and interaction.output_image.data is not None
+    ):
+        return (
+            base64.b64decode(interaction.output_image.data),
+            interaction.output_image.mime_type or "image/jpeg",
+        )
+
+    if interaction.steps:
+        for step in interaction.steps:
+            if isinstance(step, interactions.ModelOutputStep) and step.content:
+                for content_part in step.content:
+                    if (
+                        isinstance(content_part, interactions.ImageContent)
+                        and content_part.data is not None
+                    ):
+                        return (
+                            base64.b64decode(content_part.data),
+                            content_part.mime_type or "image/jpeg",
+                        )
+
+    raise ValueError("Interaction did not contain an output image")
+
+
+def extract_output_audio(
+    interaction: interactions.Interaction,
+) -> tuple[bytes, str]:
+    """Extract raw audio bytes and MIME type from an Interaction."""
+    if (
+        interaction.output_audio is not None
+        and interaction.output_audio.data is not None
+    ):
+        return (
+            base64.b64decode(interaction.output_audio.data),
+            interaction.output_audio.mime_type or "audio/wav",
+        )
+
+    if interaction.steps:
+        for step in interaction.steps:
+            if isinstance(step, interactions.ModelOutputStep) and step.content:
+                for content_part in step.content:
+                    if (
+                        isinstance(content_part, interactions.AudioContent)
+                        and content_part.data is not None
+                    ):
+                        return (
+                            base64.b64decode(content_part.data),
+                            content_part.mime_type or "audio/wav",
+                        )
+
+    raise ValueError("Interaction did not contain output audio")
+
+
+def _read_attachment_file(path: Path) -> bytes:
+    """Read attachment bytes from disk, failing fast if missing or unreadable."""
+    if not path.exists():
+        raise HomeAssistantError(f"Attachment file not found: {path}")
+    try:
+        return path.read_bytes()
+    except OSError as err:
+        raise HomeAssistantError(
+            f"Error reading attachment file {path}: {err}"
+        ) from err
+
+
+def _format_attachment_content(
+    raw_data: bytes,
+    mime_type: str,
+) -> interactions.Content:
+    """Format raw attachment data into the appropriate Interactions Content part."""
+    b64_data = base64.b64encode(raw_data).decode("ascii")
+
+    if mime_type.startswith("image/"):
+        return format_image_content(data=raw_data, mime_type=mime_type)
+
+    if mime_type.startswith("audio/"):
+        return format_audio_content(data=b64_data, mime_type=mime_type)
+
+    if mime_type.startswith("video/"):
+        return interactions.VideoContent(data=b64_data, mime_type=cast(Any, mime_type))
+
+    if mime_type in ("application/pdf", "text/csv"):
+        return interactions.DocumentContent(
+            data=b64_data, mime_type=cast(Any, mime_type)
+        )
+
+    if mime_type.startswith("text/"):
+        return interactions.TextContent(text=raw_data.decode("utf-8", errors="replace"))
+
+    raise HomeAssistantError(f"Unsupported attachment type: {mime_type}")
+
+
+async def async_prepare_attachment_for_interactions(
+    hass: HomeAssistant,
+    attachment: conversation.Attachment,
+) -> interactions.Content:
+    """Prepare a single conversation attachment asynchronously for Interactions API."""
+    raw_data = await hass.async_add_executor_job(_read_attachment_file, attachment.path)
+    return _format_attachment_content(raw_data, attachment.mime_type)
+
+
+async def async_prepare_chat_log_attachments(
+    hass: HomeAssistant,
+    chat_log: conversation.ChatLog,
+) -> dict[str, interactions.Content]:
+    """Prepare all attachments in a chat log asynchronously for Interactions API."""
+    prepared: dict[str, interactions.Content] = {}
+    for content in chat_log.content:
+        if isinstance(content, conversation.UserContent) and content.attachments:
+            for attachment in content.attachments:
+                if attachment.media_content_id not in prepared:
+                    prepared[
+                        attachment.media_content_id
+                    ] = await async_prepare_attachment_for_interactions(
+                        hass, attachment
+                    )
+    return prepared
+
+
 def _convert_user_content_step(
     content: conversation.UserContent,
+    attachment_cache: dict[str | Path, interactions.Content] | None = None,
 ) -> interactions.UserInputStep:
-    """Convert UserContent into a UserInputStep."""
-    text = content.content or " "
-    return interactions.UserInputStep(content=[interactions.TextContent(text=text)])
+    """Convert UserContent into a UserInputStep, including any attachments."""
+    step_content: list[interactions.Content] = []
+
+    if content.attachments:
+        for attachment in content.attachments:
+            cached_part: interactions.Content | None = None
+            if attachment_cache is not None:
+                cached_part = attachment_cache.get(
+                    attachment.media_content_id
+                ) or attachment_cache.get(attachment.path)
+
+            if cached_part is not None:
+                step_content.append(cached_part)
+                continue
+
+            raw_data = _read_attachment_file(attachment.path)
+            part = _format_attachment_content(raw_data, attachment.mime_type)
+            if attachment_cache is not None:
+                attachment_cache[attachment.media_content_id] = part
+                attachment_cache[attachment.path] = part
+            step_content.append(part)
+
+    if content.content:
+        step_content.append(interactions.TextContent(text=content.content))
+    elif not step_content:
+        step_content.append(interactions.TextContent(text=" "))
+
+    return interactions.UserInputStep(content=step_content)
 
 
 def _create_thought_step(
@@ -679,14 +946,19 @@ def _convert_tool_result_step(
 
 def convert_chat_log_to_interactions_steps(
     chat_log: conversation.ChatLog,
+    *,
+    prepared_attachments: Mapping[str | Path, interactions.Content] | None = None,
 ) -> list[interactions.Step]:
     """Convert Home Assistant ChatLog history into a sequence of interaction steps."""
     steps: list[interactions.Step] = []
+    attachment_cache: dict[str | Path, interactions.Content] = (
+        dict(prepared_attachments) if prepared_attachments else {}
+    )
 
     for content in chat_log.content:
         match content:
             case conversation.UserContent():
-                steps.append(_convert_user_content_step(content))
+                steps.append(_convert_user_content_step(content, attachment_cache))
             case conversation.AssistantContent():
                 steps.extend(_convert_assistant_content_steps(content))
             case conversation.ToolResultContent():
