@@ -25,6 +25,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import llm
 from homeassistant.helpers.field_visibility import ConditionOperator, FieldCondition
 from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -33,12 +35,19 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
     TemplateSelector,
+    TextSelector,
+    TextSelectorConfig,
 )
 
 from . import GoogleGenerativeAIConfigEntry
 from .const import (
     CONF_CHAT_MODEL,
     CONF_DANGEROUS_BLOCK_THRESHOLD,
+    CONF_DECISION_CRITERIA,
+    CONF_DECISION_INPUT_TEMPLATE,
+    CONF_DECISION_INSTRUCTIONS,
+    CONF_DECISION_MODEL,
+    CONF_DECISION_TYPE,
     CONF_HARASSMENT_BLOCK_THRESHOLD,
     CONF_HATE_BLOCK_THRESHOLD,
     CONF_MAX_TOKENS,
@@ -52,8 +61,10 @@ from .const import (
     CONF_USE_GOOGLE_SEARCH_TOOL,
     CONF_USE_INTERACTIONS_API,
     CONF_VOICE,
+    CONF_WATCHED_ENTITIES,
     DEFAULT_AI_TASK_NAME,
     DEFAULT_CONVERSATION_NAME,
+    DEFAULT_DECISION_NAME,
     DEFAULT_LIVE_NAME,
     DEFAULT_STT_NAME,
     DEFAULT_STT_PROMPT,
@@ -63,6 +74,7 @@ from .const import (
     RECOMMENDED_AI_TASK_OPTIONS,
     RECOMMENDED_CHAT_MODEL,
     RECOMMENDED_CONVERSATION_OPTIONS,
+    RECOMMENDED_DECISION_MODEL,
     RECOMMENDED_HARM_BLOCK_THRESHOLD,
     RECOMMENDED_LIVE_OPTIONS,
     RECOMMENDED_MAX_TOKENS,
@@ -232,6 +244,7 @@ class GoogleGenerativeAIConfigFlow(ConfigFlow, domain=DOMAIN):
             "tts": LLMSubentryFlowHandler,
             "ai_task_data": LLMSubentryFlowHandler,
             "live": LLMSubentryFlowHandler,
+            "decision": DecisionSubentryFlowHandler,
         }
 
 
@@ -423,6 +436,7 @@ async def google_generative_ai_config_option_schema(
             api_model.name
             and ("tts" in api_model.name) == (subentry_type == "tts")
             and "vision" not in api_model.name
+            and "decision" not in api_model.name
             and api_model.supported_actions
             and "generateContent" in api_model.supported_actions
         )
@@ -599,3 +613,112 @@ async def google_generative_ai_config_option_schema(
         )
 
     return schema
+
+
+class DecisionSubentryFlowHandler(ConfigSubentryFlow):
+    """Flow for managing decision subentries."""
+
+    @property
+    def _is_new(self) -> bool:
+        """Return if this is a new subentry."""
+        return self.source == "user"
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Add a decision subentry."""
+        return await self.async_step_set_options(user_input)
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Reconfigure a decision subentry."""
+        return await self.async_step_set_options(user_input)
+
+    async def async_step_set_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Configure a decision entity."""
+        if self._get_entry().state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="entry_not_loaded")
+
+        options: Mapping[str, Any] = (
+            {} if self._is_new else self._get_reconfigure_subentry().data
+        )
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            decision_type = user_input[CONF_DECISION_TYPE]
+            if decision_type in ("choice", "score") and not user_input.get(
+                CONF_DECISION_CRITERIA
+            ):
+                errors[CONF_DECISION_CRITERIA] = "criteria_required"
+            else:
+                if self._is_new:
+                    return self.async_create_entry(
+                        title=user_input.pop(CONF_NAME),
+                        data=user_input,
+                    )
+                return self.async_update_and_abort(
+                    self._get_entry(),
+                    self._get_reconfigure_subentry(),
+                    data=user_input,
+                )
+
+        schema: dict[Any, Any] = {}
+        if self._is_new:
+            schema[probatio.Required(CONF_NAME, default=DEFAULT_DECISION_NAME)] = str
+
+        schema.update(
+            {
+                probatio.Required(
+                    CONF_DECISION_MODEL,
+                    default=options.get(
+                        CONF_DECISION_MODEL, RECOMMENDED_DECISION_MODEL
+                    ),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[
+                            "models/gemini-decision-2",
+                            "models/gemini-decision-1",
+                        ],
+                        custom_value=True,
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                probatio.Required(
+                    CONF_DECISION_TYPE,
+                    default=options.get(CONF_DECISION_TYPE, "noul"),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=["noul", "choice", "score"],
+                        translation_key="decision_type",
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                probatio.Required(
+                    CONF_DECISION_INSTRUCTIONS,
+                    default=options.get(CONF_DECISION_INSTRUCTIONS, ""),
+                ): TextSelector(TextSelectorConfig(multiline=True)),
+                probatio.Required(
+                    CONF_DECISION_INPUT_TEMPLATE,
+                    default=options.get(CONF_DECISION_INPUT_TEMPLATE, ""),
+                ): TemplateSelector(),
+                probatio.Optional(
+                    CONF_DECISION_CRITERIA,
+                    description={
+                        "suggested_value": options.get(CONF_DECISION_CRITERIA)
+                    },
+                ): dict,
+                probatio.Optional(
+                    CONF_WATCHED_ENTITIES,
+                    default=options.get(CONF_WATCHED_ENTITIES, []),
+                ): EntitySelector(EntitySelectorConfig(multiple=True)),
+            }
+        )
+
+        return self.async_show_form(
+            step_id="set_options",
+            data_schema=probatio.Schema(schema),
+            errors=errors,
+        )

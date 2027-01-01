@@ -8,7 +8,7 @@ import datetime as dt
 import mimetypes
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, override
 
 from google.genai import Client
 from google.genai.errors import APIError, ClientError
@@ -39,15 +39,25 @@ import probatio
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers import device_registry as dr, llm
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.event import (
+    EventStateChangedData,
+    async_track_state_change_event,
+)
+from homeassistant.helpers.template import Template
 
 from .const import (
     CONF_CHAT_MODEL,
     CONF_DANGEROUS_BLOCK_THRESHOLD,
+    CONF_DECISION_CRITERIA,
+    CONF_DECISION_INPUT_TEMPLATE,
+    CONF_DECISION_INSTRUCTIONS,
+    CONF_DECISION_MODEL,
+    CONF_DECISION_TYPE,
     CONF_HARASSMENT_BLOCK_THRESHOLD,
     CONF_HATE_BLOCK_THRESHOLD,
     CONF_MAX_TOKENS,
@@ -59,11 +69,13 @@ from .const import (
     CONF_TOP_P,
     CONF_USE_GOOGLE_SEARCH_TOOL,
     CONF_USE_INTERACTIONS_API,
+    CONF_WATCHED_ENTITIES,
     DOMAIN,
     FILE_POLLING_INTERVAL_SECONDS,
     LIVE_MODEL,
     LOGGER,
     RECOMMENDED_CHAT_MODEL,
+    RECOMMENDED_DECISION_MODEL,
     RECOMMENDED_HARM_BLOCK_THRESHOLD,
     RECOMMENDED_MAX_TOKENS,
     RECOMMENDED_STT_MODEL,
@@ -1209,3 +1221,110 @@ async def async_prepare_files_for_prompt(
         await asyncio.gather(*tasks)
 
     return prompt_parts
+
+
+DECISION_QUESTION_ID = "decision"
+
+
+class GoogleGenerativeAIDecisionBaseEntity(Entity):
+    """Shared base entity for decision subentries."""
+
+    _attr_has_entity_name = True
+    _attr_name = None
+    _attr_should_poll = False
+
+    def __init__(self, client: Client, subentry: ConfigSubentry) -> None:
+        """Initialize the decision entity."""
+        self._client = client
+        self._subentry = subentry
+        self._attr_unique_id = subentry.subentry_id
+        self._attr_device_info = get_device_info(subentry)
+        self._decision_type: str = subentry.data[CONF_DECISION_TYPE]
+        self._model: str = subentry.data.get(
+            CONF_DECISION_MODEL, RECOMMENDED_DECISION_MODEL
+        )
+        self._instructions: str = subentry.data[CONF_DECISION_INSTRUCTIONS]
+        self._criteria: Any = subentry.data.get(CONF_DECISION_CRITERIA)
+        self._input_template: str = subentry.data[CONF_DECISION_INPUT_TEMPLATE]
+        self._watched_entities: list[str] = list(
+            subentry.data.get(CONF_WATCHED_ENTITIES) or ()
+        )
+        self._last_answer: Any = None
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to watched entity state changes if configured."""
+        await super().async_added_to_hass()
+        if self._watched_entities:
+            self.async_on_remove(
+                async_track_state_change_event(
+                    self.hass,
+                    self._watched_entities,
+                    self._handle_watched_state_change,
+                )
+            )
+
+    @callback
+    def _handle_watched_state_change(self, event: Event[EventStateChangedData]) -> None:
+        """Schedule a decision refresh when a watched entity changes state."""
+        self.async_schedule_update_ha_state(force_refresh=True)
+
+    def _build_question_spec(self) -> dict[str, Any]:
+        """Build the single-question spec for the Decisions API."""
+        spec: dict[str, Any] = {
+            "type": self._decision_type,
+            "instructions": self._instructions,
+        }
+        if self._criteria is not None:
+            spec["criteria"] = self._criteria
+        return spec
+
+    async def async_update(self) -> None:
+        """Render the input template and evaluate the decision."""
+        from .decisions import async_decide  # noqa: PLC0415
+
+        try:
+            rendered = Template(self._input_template, self.hass).async_render(
+                parse_result=False
+            )
+        except TemplateError as err:
+            LOGGER.error(
+                "Error rendering decision input template for %s: %s",
+                self.entity_id,
+                err,
+            )
+            self._attr_available = False
+            return
+
+        try:
+            response = await async_decide(
+                self.hass,
+                self._client,
+                model=self._model,
+                input_text=str(rendered),
+                questions={DECISION_QUESTION_ID: self._build_question_spec()},
+            )
+        except HomeAssistantError as err:
+            LOGGER.error("Error updating decision entity %s: %s", self.entity_id, err)
+            self._attr_available = False
+            return
+
+        if response.usage is not None:
+            async_dispatcher_send(
+                self.hass,
+                SIGNAL_USAGE.format(self._subentry.subentry_id),
+                TokenUsage.from_interaction_usage(response.usage),
+            )
+
+        answer = (response.answers or {}).get(DECISION_QUESTION_ID)
+        if answer is None:
+            self._attr_available = False
+            return
+
+        self._attr_available = True
+        self._last_answer = answer
+        self._apply_answer(answer)
+
+    def _apply_answer(self, answer: Any) -> None:
+        """Apply the API answer to entity state and attributes."""
+        raise NotImplementedError

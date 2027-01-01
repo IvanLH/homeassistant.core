@@ -1,0 +1,307 @@
+"""Tests for Google Generative AI Decision entities and subentry flow."""
+
+from types import MappingProxyType
+from unittest.mock import AsyncMock
+
+from google.genai import decisions, interactions
+from google.genai.errors import APIError
+import pytest
+from pytest_homeassistant.common import MockConfigEntry
+
+from homeassistant.components.google_generative_ai_conversation.const import (
+    CONF_DECISION_CRITERIA,
+    CONF_DECISION_INPUT_TEMPLATE,
+    CONF_DECISION_INSTRUCTIONS,
+    CONF_DECISION_MODEL,
+    CONF_DECISION_TYPE,
+    CONF_WATCHED_ENTITIES,
+    DOMAIN,
+    RECOMMENDED_DECISION_MODEL,
+    SIGNAL_USAGE,
+)
+from homeassistant.components.google_generative_ai_conversation.entity import TokenUsage
+from homeassistant.config_entries import ConfigSubentry
+from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+
+async def _add_decision_subentry(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    *,
+    title: str,
+    decision_type: str,
+    instructions: str = "Evaluate this",
+    input_template: str = "{{ states('sensor.test') }}",
+    criteria: object = None,
+    watched_entities: list[str] | None = None,
+) -> ConfigSubentry:
+    """Create and attach a decision subentry, then reload the config entry."""
+    data: dict[str, object] = {
+        CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
+        CONF_DECISION_TYPE: decision_type,
+        CONF_DECISION_INSTRUCTIONS: instructions,
+        CONF_DECISION_INPUT_TEMPLATE: input_template,
+    }
+    if criteria is not None:
+        data[CONF_DECISION_CRITERIA] = criteria
+    if watched_entities is not None:
+        data[CONF_WATCHED_ENTITIES] = watched_entities
+
+    subentry = ConfigSubentry(
+        data=MappingProxyType(data),
+        subentry_type="decision",
+        title=title,
+        unique_id=None,
+    )
+    hass.config_entries.async_add_subentry(config_entry, subentry)
+    await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    return subentry
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_noul_binary_sensor(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test noul decision subentry creates a binary sensor and dispatches usage."""
+    hass.states.async_set("sensor.test", "package on porch")
+    subentry = await _add_decision_subentry(
+        hass,
+        mock_config_entry,
+        title="Porch Package",
+        decision_type="noul",
+    )
+
+    entity_id = entity_registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, subentry.subentry_id
+    )
+    assert entity_id is not None
+
+    received_usage: list[TokenUsage] = []
+    unsub = async_dispatcher_connect(
+        hass,
+        SIGNAL_USAGE.format(subentry.subentry_id),
+        received_usage.append,
+    )
+
+    mock_config_entry.runtime_data.aio.decisions.create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={
+                "decision": decisions.NoulAnswer(
+                    type="noul", noul=0.87, confidence=0.92
+                )
+            },
+            usage=interactions.Usage(total_input_tokens=15, total_output_tokens=0),
+        )
+    )
+
+    await hass.services.async_call(
+        "homeassistant",
+        "update_entity",
+        {"entity_id": entity_id},
+        blocking=True,
+    )
+    unsub()
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == STATE_ON
+    assert state.attributes["probability"] == 0.87
+    assert state.attributes["confidence"] == 0.92
+    assert len(received_usage) == 1
+    assert received_usage[0].input_tokens == 15
+
+    mock_config_entry.runtime_data.aio.decisions.create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={
+                "decision": decisions.NoulAnswer(type="noul", noul=0.2, confidence=0.85)
+            }
+        )
+    )
+    await hass.services.async_call(
+        "homeassistant",
+        "update_entity",
+        {"entity_id": entity_id},
+        blocking=True,
+    )
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == STATE_OFF
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_choice_sensor(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test choice decision subentry creates a sensor with probabilities."""
+    hass.states.async_set("sensor.test", "loud knock")
+    subentry = await _add_decision_subentry(
+        hass,
+        mock_config_entry,
+        title="Door Event",
+        decision_type="choice",
+        criteria={"delivery": "Package drop", "visitor": "Person visiting"},
+    )
+
+    entity_id = entity_registry.async_get_entity_id(
+        "sensor", DOMAIN, subentry.subentry_id
+    )
+    assert entity_id is not None
+
+    mock_config_entry.runtime_data.aio.decisions.create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={
+                "decision": decisions.ChoiceAnswer(
+                    type="choice",
+                    choice="visitor",
+                    confidence=0.91,
+                    probabilities={"delivery": 0.09, "visitor": 0.91},
+                )
+            }
+        )
+    )
+
+    await hass.services.async_call(
+        "homeassistant",
+        "update_entity",
+        {"entity_id": entity_id},
+        blocking=True,
+    )
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == "visitor"
+    assert state.attributes["confidence"] == 0.91
+    assert state.attributes["probabilities"] == {"delivery": 0.09, "visitor": 0.91}
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_score_sensor_and_watched_entity(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test score decision sensor refreshes when a watched entity changes state."""
+    hass.states.async_set("sensor.test", "normal")
+    subentry = await _add_decision_subentry(
+        hass,
+        mock_config_entry,
+        title="Urgency Score",
+        decision_type="score",
+        criteria=["Low", "Medium", "High"],
+        watched_entities=["sensor.test"],
+    )
+
+    entity_id = entity_registry.async_get_entity_id(
+        "sensor", DOMAIN, subentry.subentry_id
+    )
+    assert entity_id is not None
+
+    mock_create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={
+                "decision": decisions.ScoreAnswer(
+                    type="score",
+                    score=1.756,
+                    confidence=0.88,
+                    probabilities={"0": 0.05, "1": 0.15, "2": 0.8},
+                    legend={"0": "Low", "1": "Medium", "2": "High"},
+                )
+            }
+        )
+    )
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    hass.states.async_set("sensor.test", "urgent smoke")
+    await hass.async_block_till_done()
+
+    mock_create.assert_awaited_once()
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == "1.76"
+    assert state.attributes["legend"] == {"0": "Low", "1": "Medium", "2": "High"}
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_decision_entity_api_error_sets_unavailable(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test API errors mark decision entity unavailable."""
+    hass.states.async_set("sensor.test", "hello")
+    subentry = await _add_decision_subentry(
+        hass,
+        mock_config_entry,
+        title="Error Test",
+        decision_type="noul",
+    )
+
+    entity_id = entity_registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, subentry.subentry_id
+    )
+    assert entity_id is not None
+
+    mock_config_entry.runtime_data.aio.decisions.create = AsyncMock(
+        side_effect=APIError(500, {"error": {"message": "boom"}})
+    )
+
+    await hass.services.async_call(
+        "homeassistant",
+        "update_entity",
+        {"entity_id": entity_id},
+        blocking=True,
+    )
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == STATE_UNAVAILABLE
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_decision_subentry_flow_validation_and_create(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test creating a decision subentry via the UI flow."""
+    result = await hass.config_entries.subentries.async_init(
+        (mock_config_entry.entry_id, "decision"),
+        context={"source": "user"},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "set_options"
+
+    invalid = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {
+            "name": "Bad Choice",
+            CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
+            CONF_DECISION_TYPE: "choice",
+            CONF_DECISION_INSTRUCTIONS: "Pick one",
+            CONF_DECISION_INPUT_TEMPLATE: "hello",
+        },
+    )
+    assert invalid["type"] is FlowResultType.FORM
+    assert invalid["errors"] == {CONF_DECISION_CRITERIA: "criteria_required"}
+
+    created = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {
+            "name": "Package Check",
+            CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
+            CONF_DECISION_TYPE: "noul",
+            CONF_DECISION_INSTRUCTIONS: "Is a package present?",
+            CONF_DECISION_INPUT_TEMPLATE: "{{ states('sensor.porch') }}",
+        },
+    )
+    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert created["title"] == "Package Check"
+    assert created["data"][CONF_DECISION_TYPE] == "noul"

@@ -107,6 +107,38 @@
         }
       }
     },
+    "decision": {
+      "abort": {
+        "entry_not_loaded": "[%key:component::google_generative_ai_conversation::config_subentries::conversation::abort::entry_not_loaded%]"
+      },
+      "entry_type": "Decision",
+      "error": {
+        "criteria_required": "Criteria are required for choice and score decisions."
+      },
+      "initiate_flow": {
+        "reconfigure": "Reconfigure decision",
+        "user": "Add decision"
+      },
+      "step": {
+        "set_options": {
+          "data": {
+            "criteria": "Criteria",
+            "decision_model": "[%key:common::generic::model%]",
+            "decision_type": "Decision type",
+            "input_template": "Input template",
+            "instructions": "Instructions",
+            "name": "[%key:common::config_flow::data::name%]",
+            "watched_entities": "Watched entities"
+          },
+          "data_description": {
+            "criteria": "Optional for boolean (noul) decisions. Required mapping for choice or list of rubric descriptions for score.",
+            "input_template": "Template rendered to produce the text evaluated by the Decisions API.",
+            "instructions": "Question or rubric instructions for the decision.",
+            "watched_entities": "Entities whose state changes trigger a refresh. Leave empty for manual refresh only."
+          }
+        }
+      }
+    },
     "live": {
       "abort": {
         "entry_not_loaded": "[%key:component::google_generative_ai_conversation::config_subentries::conversation::abort::entry_not_loaded%]"
@@ -256,6 +288,13 @@
         "last_changed": "Last changed",
         "last_updated": "Last updated",
         "state": "State"
+      }
+    },
+    "decision_type": {
+      "options": {
+        "choice": "Choice",
+        "noul": "Boolean (Noul)",
+        "score": "Score"
       }
     },
     "thinking_level": {

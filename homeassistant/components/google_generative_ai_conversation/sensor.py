@@ -4,8 +4,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import override
 
+from google.genai import decisions
+
 from homeassistant.components.sensor import (
     RestoreSensor,
+    SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
@@ -16,8 +19,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import GoogleGenerativeAIConfigEntry
-from .const import SIGNAL_USAGE
-from .entity import TokenUsage, get_device_info
+from .const import CONF_DECISION_TYPE, SIGNAL_USAGE
+from .entity import GoogleGenerativeAIDecisionBaseEntity, TokenUsage, get_device_info
 
 PARALLEL_UPDATES = 0
 
@@ -58,13 +61,20 @@ async def async_setup_entry(
     config_entry: GoogleGenerativeAIConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up token usage sensors for Google Generative AI subentries."""
+    """Set up token usage and decision sensors for Google Generative AI subentries."""
     for subentry in config_entry.subentries.values():
+        entities: list[SensorEntity] = [
+            GoogleGenerativeAIUsageSensor(subentry, description)
+            for description in SENSORS
+        ]
+        if subentry.subentry_type == "decision" and subentry.data.get(
+            CONF_DECISION_TYPE
+        ) in ("choice", "score"):
+            entities.append(
+                GoogleGenerativeAIDecisionSensor(config_entry.runtime_data, subentry)
+            )
         async_add_entities(
-            (
-                GoogleGenerativeAIUsageSensor(subentry, description)
-                for description in SENSORS
-            ),
+            entities,
             config_subentry_id=subentry.subentry_id,
         )
 
@@ -114,3 +124,31 @@ class GoogleGenerativeAIUsageSensor(RestoreSensor):
         if (delta := self.entity_description.value_fn(usage)) > 0:
             self._attr_native_value += delta
             self.async_write_ha_state()
+
+
+class GoogleGenerativeAIDecisionSensor(
+    GoogleGenerativeAIDecisionBaseEntity, SensorEntity
+):
+    """Sensor backed by a Gemini choice or score decision."""
+
+    @override
+    def _apply_answer(self, answer: decisions.Answer) -> None:
+        """Apply a ChoiceAnswer or ScoreAnswer to the sensor state."""
+        if isinstance(answer, decisions.ChoiceAnswer):
+            self._attr_native_value = answer.choice
+            self._attr_extra_state_attributes = {
+                "confidence": answer.confidence,
+                "probabilities": dict(answer.probabilities or {}),
+            }
+            return
+        if isinstance(answer, decisions.ScoreAnswer):
+            self._attr_native_value = round(answer.score, 2)
+            attrs: dict[str, object] = {
+                "confidence": answer.confidence,
+                "probabilities": dict(answer.probabilities or {}),
+            }
+            if answer.legend:
+                attrs["legend"] = dict(answer.legend)
+            self._attr_extra_state_attributes = attrs
+            return
+        self._attr_available = False

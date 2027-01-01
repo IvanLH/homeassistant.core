@@ -43,6 +43,7 @@ from .services import async_setup_services
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = (
     Platform.AI_TASK,
+    Platform.BINARY_SENSOR,
     Platform.CONVERSATION,
     Platform.SENSOR,
     Platform.STT,
