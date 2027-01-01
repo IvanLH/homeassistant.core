@@ -657,6 +657,7 @@ def _convert_assistant_content_steps(
         else []
     )
     handled_tool_indices: set[int] = set()
+    native_step_call_ids: set[str] = set()
     single_thought = len([d for d in part_details if d.part_type == "thought"]) == 1
 
     for detail in part_details:
@@ -667,16 +668,6 @@ def _convert_assistant_content_steps(
                         detail, content.thinking_content, single_thought
                     )
                 )
-            case "google_search_call":
-                _, search_tool = _find_tool_call(
-                    content.tool_calls, detail.index, True, handled_tool_indices
-                )
-                if search_tool:
-                    steps.append(
-                        _create_google_search_step(
-                            search_tool, detail.thought_signature
-                        )
-                    )
             case "function_call":
                 _, func_tool = _find_tool_call(
                     content.tool_calls, detail.index, False, handled_tool_indices
@@ -688,6 +679,8 @@ def _convert_assistant_content_steps(
                     steps.append(
                         _NATIVE_STEP_ADAPTER.validate_python(detail.native_step)
                     )
+                    if isinstance(step_id := detail.native_step.get("id"), str):
+                        native_step_call_ids.add(step_id)
 
     if content.thinking_content and not any(
         isinstance(s, interactions.ThoughtStep) for s in steps
@@ -699,7 +692,7 @@ def _convert_assistant_content_steps(
 
     if content.tool_calls:
         for idx, tool_call in enumerate(content.tool_calls):
-            if idx in handled_tool_indices:
+            if idx in handled_tool_indices or tool_call.id in native_step_call_ids:
                 continue
             if tool_call.tool_name == "google_search":
                 steps.append(_create_google_search_step(tool_call, None))

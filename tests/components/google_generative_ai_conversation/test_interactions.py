@@ -1487,10 +1487,21 @@ async def test_convert_chat_log_to_interactions_steps_google_search_multiturn(
             native=ContentDetails(
                 part_details=[
                     PartDetails(
-                        part_type="google_search_call",
+                        part_type="native_step",
                         index=0,
                         length=0,
-                        thought_signature=search_sig,
+                        native_step={
+                            "type": "google_search_call",
+                            "id": "call_491782",
+                            "arguments": {
+                                "queries": [
+                                    "Super Bowl LX 2026 winner",
+                                    "Super Bowl LX date location",
+                                ]
+                            },
+                            "signature": search_sig,
+                            "search_type": "web_search",
+                        },
                     ),
                     PartDetails(
                         part_type="native_step",
@@ -1808,10 +1819,16 @@ async def test_convert_chat_log_to_interactions_steps_multi_thought_and_search(
                         thought_signature=sig_t1,
                     ),
                     PartDetails(
-                        part_type="google_search_call",
+                        part_type="native_step",
                         index=0,
                         length=0,
-                        thought_signature=sig_s1,
+                        native_step={
+                            "type": "google_search_call",
+                            "id": "search_call_1",
+                            "arguments": {"queries": ["weather in Paris"]},
+                            "signature": sig_s1,
+                            "search_type": "web_search",
+                        },
                     ),
                     PartDetails(
                         part_type="thought",
@@ -1820,10 +1837,18 @@ async def test_convert_chat_log_to_interactions_steps_multi_thought_and_search(
                         thought_signature=sig_t2,
                     ),
                     PartDetails(
-                        part_type="google_search_call",
+                        part_type="native_step",
                         index=1,
                         length=0,
-                        thought_signature=sig_s2,
+                        native_step={
+                            "type": "google_search_call",
+                            "id": "search_call_2",
+                            "arguments": {
+                                "queries": ["what to wear in Paris sunny 18C"]
+                            },
+                            "signature": sig_s2,
+                            "search_type": "web_search",
+                        },
                     ),
                 ]
             ),
