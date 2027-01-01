@@ -1,0 +1,135 @@
+{
+  "scenarios": [
+    {
+      "name": "conversation_basic",
+      "description": "Single-turn chat reply verifying Interactions API response.",
+      "mode": "conversation",
+      "default": true,
+      "turns": [
+        {
+          "prompt": "Reply with the single word PONG.",
+          "expect": {
+            "contains_all": ["pong"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "conversation_multiturn",
+      "description": "Multi-turn chat verifying conversation_id tracking and recall.",
+      "mode": "conversation",
+      "default": true,
+      "turns": [
+        {
+          "prompt": "Remember the codeword PINEAPPLE. Just reply OK."
+        },
+        {
+          "prompt": "What was the codeword I just asked you to remember?",
+          "expect": {
+            "contains_all": ["pineapple"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "conversation_tool",
+      "description": "Userland tool call round-trip with FunctionResultStep replay.",
+      "mode": "conversation",
+      "default": true,
+      "llm_tool": true,
+      "turns": [
+        {
+          "prompt": "Call get_e2e_weather for Paris and tell me the temperature.",
+          "expect": {
+            "tool_called": true,
+            "tool_args_contains": {
+              "city": "Paris"
+            },
+            "contains_any": ["19", "paris"]
+          }
+        },
+        {
+          "prompt": "What city did you check?",
+          "expect": {
+            "contains_all": ["paris"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "conversation_google_search",
+      "description": "Google Search grounding with multi-turn follow-up signature replay.",
+      "mode": "conversation",
+      "default": true,
+      "enable_google_search": true,
+      "turns": [
+        {
+          "prompt": "Search the web for the capital of France.",
+          "expect": {
+            "contains_all": ["paris"]
+          }
+        },
+        {
+          "prompt": "What river runs through that city?",
+          "expect": {
+            "contains_all": ["seine"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "ai_task_data",
+      "description": "AI Task structured JSON output generation.",
+      "mode": "ai_task_data",
+      "default": true,
+      "prompt": "Return the color of a ripe banana.",
+      "schema": {
+        "color": "str"
+      },
+      "expect": {
+        "json_keys": ["color"],
+        "json_contains_ci": {
+          "color": "yellow"
+        }
+      }
+    },
+    {
+      "name": "ai_task_image",
+      "description": "AI Task image generation via Interactions API.",
+      "mode": "ai_task_image",
+      "default": true,
+      "prompt": "A minimalist blue square on a white background.",
+      "expect": {
+        "mime_prefix": "image/",
+        "min_bytes": 1024
+      }
+    },
+    {
+      "name": "tts_and_stt",
+      "description": "Synthesize WAV audio via TTS and transcribe via unified STT.",
+      "mode": "tts_and_stt",
+      "default": true,
+      "text": "Hello from Home Assistant.",
+      "language": "en-US",
+      "expect": {
+        "tts_ext": "wav",
+        "tts_min_bytes": 1024,
+        "transcript_contains_all": ["hello", "home assistant"]
+      }
+    },
+    {
+      "name": "stt_transcribe",
+      "description": "Synthesize WAV audio via TTS and transcribe via -transcribe model.",
+      "mode": "tts_and_stt",
+      "default": false,
+      "use_transcribe_model": true,
+      "text": "Hello from Home Assistant.",
+      "language": "en-US",
+      "expect": {
+        "tts_ext": "wav",
+        "tts_min_bytes": 1024,
+        "transcript_contains_all": ["hello", "home assistant"]
+      }
+    }
+  ]
+}

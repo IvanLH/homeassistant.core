@@ -1,4 +1,4 @@
-"""Run live end-to-end scenarios for Google Gemini Interactions API in-process.
+"""Run declarative JSON E2E scenarios for Google Gemini Interactions API in-process.
 
 Usage:
     GEMINI_API_KEY=... uv run --no-sync python3 -m script.gemini_interactions_e2e
@@ -12,6 +12,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -19,6 +21,7 @@ from typing import Any, override
 
 import probatio
 
+from homeassistant import auth, bootstrap, config_entries, loader
 from homeassistant.components import ai_task, conversation, stt, tts
 from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_CHAT_MODEL,
@@ -41,7 +44,11 @@ from homeassistant.helpers import entity_registry as er, llm
 from homeassistant.setup import async_setup_component
 
 DEFAULT_TRANSCRIBE_MODEL = "models/gemini-3.5-transcribe"
+DEFAULT_SCENARIOS_FILE = Path(__file__).with_name(
+    "gemini_interactions_e2e_scenarios.json"
+)
 _E2E_LLM_API_ID = "gemini_e2e_tools"
+_SCHEMA_TYPES: dict[str, type] = {"str": str, "int": int, "float": float, "bool": bool}
 
 
 @dataclass(slots=True)
@@ -101,6 +108,43 @@ class _E2ELLMAPI(llm.API):
         )
 
 
+def load_scenarios(path: Path) -> list[dict[str, Any]]:
+    """Load scenario definitions from a JSON file."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    scenarios = data.get("scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError(f"No scenarios found in {path}")
+    return scenarios
+
+
+def _check_text_expectations(
+    reply: str,
+    expect: dict[str, Any],
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> None:
+    """Assert declarative expectations on a text reply and optional tool calls."""
+    lower = reply.lower()
+    for needle in expect.get("contains_all", []):
+        if needle.lower() not in lower:
+            raise AssertionError(f"Expected {needle!r} in reply {reply!r}")
+    if any_needles := expect.get("contains_any"):
+        if not any(n.lower() in lower for n in any_needles):
+            raise AssertionError(f"Expected one of {any_needles!r} in reply {reply!r}")
+    if expect.get("tool_called") and not tool_calls:
+        raise AssertionError(f"Expected tool call, got none (reply={reply!r})")
+    if expected_args := expect.get("tool_args_contains"):
+        if not any(
+            all(
+                str(call.get(k, "")).lower() == str(v).lower()
+                for k, v in expected_args.items()
+            )
+            for call in (tool_calls or [])
+        ):
+            raise AssertionError(
+                f"Expected tool args matching {expected_args!r}, got {tool_calls!r}"
+            )
+
+
 async def _create_config_entry(
     hass: HomeAssistant,
     api_key: str,
@@ -108,12 +152,12 @@ async def _create_config_entry(
     chat_model: str,
     tts_model: str,
     stt_model: str,
-    image_model: str,
+    ai_task_model: str,
     use_interactions_api: bool,
     enable_google_search: bool = False,
     llm_hass_api: list[str] | None = None,
 ) -> ConfigEntry:
-    """Create and register an in-process Gemini config entry with subentries."""
+    """Create and load an in-process Gemini config entry with subentries."""
     subentries = [
         ConfigSubentry(
             data={
@@ -131,7 +175,7 @@ async def _create_config_entry(
         ConfigSubentry(
             data={
                 CONF_RECOMMENDED: False,
-                CONF_CHAT_MODEL: image_model,
+                CONF_CHAT_MODEL: ai_task_model,
                 CONF_USE_INTERACTIONS_API: use_interactions_api,
             },
             subentry_type="ai_task_data",
@@ -160,7 +204,6 @@ async def _create_config_entry(
             unique_id=None,
         ),
     ]
-
     entry = ConfigEntry(
         version=2,
         minor_version=5,
@@ -195,11 +238,9 @@ def _find_entity_id(hass: HomeAssistant, entry_id: str, platform: str) -> str:
 
 
 def _wav_to_pcm_stream(
-    wav_bytes: bytes,
+    wav_bytes: bytes, language: str
 ) -> tuple[stt.SpeechMetadata, AsyncIterator[bytes]]:
-    """Convert WAV bytes into 16kHz mono 16-bit PCM SpeechMetadata and chunk stream."""
-    import subprocess  # noqa: PLC0415
-
+    """Resample WAV bytes to 16kHz mono 16-bit PCM for STT."""
     proc = subprocess.run(
         [
             "ffmpeg",
@@ -224,7 +265,7 @@ def _wav_to_pcm_stream(
     )
     frames = proc.stdout
     metadata = stt.SpeechMetadata(
-        language="en-US",
+        language=language,
         format=stt.AudioFormats.WAV,
         codec=stt.AudioCodecs.PCM,
         bit_rate=stt.AudioBitRates.BITRATE_16,
@@ -233,9 +274,8 @@ def _wav_to_pcm_stream(
     )
 
     async def _gen() -> AsyncIterator[bytes]:
-        chunk_size = 4096
-        for idx in range(0, len(frames), chunk_size):
-            yield frames[idx : idx + chunk_size]
+        for idx in range(0, len(frames), 4096):
+            yield frames[idx : idx + 4096]
 
     return metadata, _gen()
 
@@ -253,8 +293,6 @@ async def _with_hass(
 ) -> str:
     """Spin up a minimal real HomeAssistant instance for a scenario."""
     with tempfile.TemporaryDirectory(prefix="ha_gemini_e2e_") as config_dir:
-        from homeassistant import auth, bootstrap, config_entries, loader  # noqa: PLC0415
-
         hass = HomeAssistant(config_dir)
         hass.config.internal_url = "http://127.0.0.1:8123"
         hass.config_entries = config_entries.ConfigEntries(hass, {})
@@ -279,7 +317,7 @@ async def _with_hass(
                 chat_model=args.model,
                 tts_model=args.tts_model,
                 stt_model=stt_model or args.model,
-                image_model=ai_task_model or args.image_model,
+                ai_task_model=ai_task_model or args.model,
                 use_interactions_api=not args.legacy,
                 enable_google_search=enable_google_search,
                 llm_hass_api=llm_hass_api,
@@ -294,223 +332,185 @@ async def _with_hass(
             await hass.async_stop()
 
 
-async def _scenario_conversation_basic(api_key: str, args: argparse.Namespace) -> str:
-    async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
-        agent_id = _find_entity_id(hass, entry.entry_id, "conversation")
-        result = await conversation.async_converse(
-            hass,
-            text="Reply with the single word PONG.",
-            conversation_id=None,
-            context=Context(),
-            agent_id=agent_id,
-        )
-        reply = result.response.speech["plain"]["speech"]
-        if "pong" not in reply.lower():
-            raise AssertionError(f"Expected PONG in reply, got: {reply!r}")
-        token_sensors = {
-            s.entity_id: s.state
-            for s in hass.states.async_all("sensor")
-            if "conversation_input_tokens" in s.entity_id
-            or "conversation_output_tokens" in s.entity_id
-        }
-        return f"reply={reply!r}, sensors={token_sensors}"
-
-    return await _with_hass(api_key, args, _run)
-
-
-async def _scenario_conversation_multiturn(
-    api_key: str, args: argparse.Namespace
+async def _run_conversation(
+    api_key: str, args: argparse.Namespace, scenario: dict[str, Any]
 ) -> str:
-    async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
-        agent_id = _find_entity_id(hass, entry.entry_id, "conversation")
-        r1 = await conversation.async_converse(
-            hass,
-            text="Remember the codeword PINEAPPLE. Just reply OK.",
-            conversation_id=None,
-            context=Context(),
-            agent_id=agent_id,
-        )
-        r2 = await conversation.async_converse(
-            hass,
-            text="What was the codeword I just asked you to remember?",
-            conversation_id=r1.conversation_id,
-            context=Context(),
-            agent_id=agent_id,
-        )
-        reply = r2.response.speech["plain"]["speech"]
-        if "pineapple" not in reply.lower():
-            raise AssertionError(f"Expected PINEAPPLE in follow-up, got: {reply!r}")
-        return f"conv_id={r1.conversation_id}, follow_up={reply!r}"
-
-    return await _with_hass(api_key, args, _run)
-
-
-async def _scenario_conversation_tool(api_key: str, args: argparse.Namespace) -> str:
-    tool = _EchoWeatherTool()
+    tool = _EchoWeatherTool() if scenario.get("llm_tool") else None
 
     async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
         agent_id = _find_entity_id(hass, entry.entry_id, "conversation")
-        r1 = await conversation.async_converse(
-            hass,
-            text="Call get_e2e_weather for Paris and tell me the temperature.",
-            conversation_id=None,
-            context=Context(),
-            agent_id=agent_id,
+        conv_id: str | None = None
+        replies: list[str] = []
+        for turn in scenario["turns"]:
+            res = await conversation.async_converse(
+                hass,
+                text=turn["prompt"],
+                conversation_id=conv_id,
+                context=Context(),
+                agent_id=agent_id,
+            )
+            conv_id = res.conversation_id
+            reply = res.response.speech["plain"]["speech"]
+            replies.append(reply)
+            if expect := turn.get("expect"):
+                _check_text_expectations(reply, expect, tool.calls if tool else None)
+        return f"conv_id={conv_id}, replies={replies!r}" + (
+            f", tool_calls={tool.calls!r}" if tool else ""
         )
-        reply1 = r1.response.speech["plain"]["speech"]
-        if not tool.calls:
-            raise AssertionError(f"Tool was not called; reply={reply1!r}")
-        r2 = await conversation.async_converse(
-            hass,
-            text="What city did you check?",
-            conversation_id=r1.conversation_id,
-            context=Context(),
-            agent_id=agent_id,
-        )
-        reply2 = r2.response.speech["plain"]["speech"]
-        if "paris" not in reply2.lower():
-            raise AssertionError(f"Expected Paris in follow-up, got: {reply2!r}")
-        return f"calls={tool.calls}, reply1={reply1!r}, reply2={reply2!r}"
 
     return await _with_hass(
         api_key,
         args,
         _run,
-        llm_hass_api=[_E2E_LLM_API_ID],
+        enable_google_search=bool(scenario.get("enable_google_search")),
+        llm_hass_api=[_E2E_LLM_API_ID] if tool else None,
         register_tool=tool,
     )
 
 
-async def _scenario_conversation_google_search(
-    api_key: str, args: argparse.Namespace
+async def _run_ai_task_data(
+    api_key: str, args: argparse.Namespace, scenario: dict[str, Any]
 ) -> str:
-    async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
-        agent_id = _find_entity_id(hass, entry.entry_id, "conversation")
-        r1 = await conversation.async_converse(
-            hass,
-            text="Search the web for the capital of France.",
-            conversation_id=None,
-            context=Context(),
-            agent_id=agent_id,
+    schema_def = scenario.get("schema")
+    structure = (
+        probatio.Schema(
+            {probatio.Required(k): _SCHEMA_TYPES[v] for k, v in schema_def.items()}
         )
-        reply1 = r1.response.speech["plain"]["speech"]
-        r2 = await conversation.async_converse(
-            hass,
-            text="What river runs through that city?",
-            conversation_id=r1.conversation_id,
-            context=Context(),
-            agent_id=agent_id,
-        )
-        reply2 = r2.response.speech["plain"]["speech"]
-        if "seine" not in reply2.lower():
-            raise AssertionError(f"Expected Seine in follow-up, got: {reply2!r}")
-        return f"reply1={reply1!r}, reply2={reply2!r}"
+        if schema_def
+        else None
+    )
 
-    return await _with_hass(api_key, args, _run, enable_google_search=True)
-
-
-async def _scenario_ai_task_data(api_key: str, args: argparse.Namespace) -> str:
     async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
         entity_id = _find_entity_id(hass, entry.entry_id, "ai_task")
         result = await ai_task.async_generate_data(
             hass,
-            task_name="e2e_structured",
+            task_name=scenario["name"],
             entity_id=entity_id,
-            instructions="Return the color of a ripe banana.",
-            structure=probatio.Schema({probatio.Required("color"): str}),
+            instructions=scenario["prompt"],
+            structure=structure,
         )
-        if not isinstance(result.data, dict) or "color" not in result.data:
-            raise AssertionError(f"Expected structured dict, got: {result.data!r}")
+        expect = scenario.get("expect", {})
+        if json_keys := expect.get("json_keys"):
+            if not isinstance(result.data, dict):
+                raise AssertionError(f"Expected dict, got {result.data!r}")
+            for key in json_keys:
+                if key not in result.data:
+                    raise AssertionError(f"Missing key {key!r} in {result.data!r}")
+        for key, expected in expect.get("json_contains_ci", {}).items():
+            actual = str(result.data.get(key, "")).lower()
+            if str(expected).lower() not in actual:
+                raise AssertionError(f"Expected {expected!r} in {key}={actual!r}")
         return f"data={result.data!r}"
 
     return await _with_hass(api_key, args, _run, ai_task_model=args.model)
 
 
-async def _scenario_ai_task_image(api_key: str, args: argparse.Namespace) -> str:
+async def _run_ai_task_image(
+    api_key: str, args: argparse.Namespace, scenario: dict[str, Any]
+) -> str:
     async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
         entity_id = _find_entity_id(hass, entry.entry_id, "ai_task")
         entity = hass.data[ai_task.DOMAIN].get_entity(entity_id)
-        chat_log = conversation.ChatLog(hass, "e2e_image")
+        chat_log = conversation.ChatLog(hass, scenario["name"])
         chat_log.async_add_user_content(
-            conversation.UserContent(
-                content="A minimalist blue square on a white background."
-            )
+            conversation.UserContent(content=scenario["prompt"])
         )
         result = await entity._async_generate_image(  # noqa: SLF001
             ai_task.GenImageTask(
-                name="e2e_image",
-                instructions="A minimalist blue square on a white background.",
+                name=scenario["name"],
+                instructions=scenario["prompt"],
             ),
             chat_log,
         )
-        if not result.image_data:
-            raise AssertionError(f"Generated empty image result: {result!r}")
-        return f"mime={result.mime_type}, bytes={len(result.image_data)}, model={result.model}"
-
-    return await _with_hass(api_key, args, _run)
-
-
-async def _scenario_tts_and_stt(
-    api_key: str, args: argparse.Namespace, *, stt_model: str | None = None
-) -> str:
-    async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
-        tts_entity_id = _find_entity_id(hass, entry.entry_id, "tts")
-        stt_entity_id = _find_entity_id(hass, entry.entry_id, "stt")
-        tts_entity = hass.data[tts.DOMAIN].get_entity(tts_entity_id)
-        stt_entity = hass.data[stt.DOMAIN].get_entity(stt_entity_id)
-
-        ext, audio_bytes = await tts_entity.async_get_tts_audio(
-            "Hello from Home Assistant.",
-            "en-US",
-            dict(tts_entity.default_options),
+        expect = scenario.get("expect", {})
+        if (prefix := expect.get("mime_prefix")) and not result.mime_type.startswith(
+            prefix
+        ):
+            raise AssertionError(
+                f"Expected mime starting with {prefix!r}, got {result.mime_type!r}"
+            )
+        if len(result.image_data) < expect.get("min_bytes", 1):
+            raise AssertionError(f"Image too small: {len(result.image_data)} bytes")
+        return (
+            f"mime={result.mime_type}, bytes={len(result.image_data)}, "
+            f"model={result.model}"
         )
-        if not audio_bytes:
-            raise AssertionError("TTS returned empty audio")
 
-        metadata, stream = _wav_to_pcm_stream(audio_bytes)
+    return await _with_hass(api_key, args, _run, ai_task_model=args.image_model)
+
+
+async def _run_tts_and_stt(
+    api_key: str, args: argparse.Namespace, scenario: dict[str, Any]
+) -> str:
+    stt_model = (
+        args.transcribe_model if scenario.get("use_transcribe_model") else args.model
+    )
+    language = scenario.get("language", "en-US")
+
+    async def _run(hass: HomeAssistant, entry: ConfigEntry) -> str:
+        tts_entity = hass.data[tts.DOMAIN].get_entity(
+            _find_entity_id(hass, entry.entry_id, "tts")
+        )
+        stt_entity = hass.data[stt.DOMAIN].get_entity(
+            _find_entity_id(hass, entry.entry_id, "stt")
+        )
+        ext, audio_bytes = await tts_entity.async_get_tts_audio(
+            scenario["text"], language, dict(tts_entity.default_options)
+        )
+        expect = scenario.get("expect", {})
+        if (exp_ext := expect.get("tts_ext")) and ext != exp_ext:
+            raise AssertionError(f"Expected TTS ext {exp_ext!r}, got {ext!r}")
+        if len(audio_bytes) < expect.get("tts_min_bytes", 1):
+            raise AssertionError(f"TTS audio too small: {len(audio_bytes)} bytes")
+
+        metadata, stream = _wav_to_pcm_stream(audio_bytes, language)
         speech_result = await stt_entity.async_process_audio_stream(metadata, stream)
         if (
             speech_result.result != stt.SpeechResultState.SUCCESS
             or not speech_result.text
         ):
             raise AssertionError(f"STT failed: {speech_result!r}")
+        lower = speech_result.text.lower()
+        for needle in expect.get("transcript_contains_all", []):
+            if needle.lower() not in lower:
+                raise AssertionError(
+                    f"Expected {needle!r} in transcript {speech_result.text!r}"
+                )
         return (
             f"tts=({ext}, {len(audio_bytes)} bytes), "
-            f"stt_model={stt_model or args.model}, text={speech_result.text!r}"
+            f"stt_model={stt_model}, text={speech_result.text!r}"
         )
 
     return await _with_hass(api_key, args, _run, stt_model=stt_model)
 
 
-SCENARIOS: dict[str, Callable[[str, argparse.Namespace], Awaitable[str]]] = {
-    "conversation_basic": _scenario_conversation_basic,
-    "conversation_multiturn": _scenario_conversation_multiturn,
-    "conversation_tool": _scenario_conversation_tool,
-    "conversation_google_search": _scenario_conversation_google_search,
-    "ai_task_data": _scenario_ai_task_data,
-    "ai_task_image": _scenario_ai_task_image,
-    "tts_and_stt": _scenario_tts_and_stt,
-    "stt_transcribe": lambda key, a: _scenario_tts_and_stt(
-        key, a, stt_model=a.transcribe_model
-    ),
+_MODE_RUNNERS: dict[
+    str, Callable[[str, argparse.Namespace, dict[str, Any]], Awaitable[str]]
+] = {
+    "conversation": _run_conversation,
+    "ai_task_data": _run_ai_task_data,
+    "ai_task_image": _run_ai_task_image,
+    "tts_and_stt": _run_tts_and_stt,
 }
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run live E2E scenarios for Google Gemini Interactions API."
+        description="Run JSON-defined live E2E scenarios for Gemini Interactions API."
     )
     parser.add_argument(
-        "--list",
-        action="store_true",
-        help="List available scenarios and exit.",
+        "--scenarios-file",
+        type=Path,
+        default=DEFAULT_SCENARIOS_FILE,
+        help="Path to the JSON scenarios file.",
     )
+    parser.add_argument("--list", action="store_true", help="List scenarios and exit.")
     parser.add_argument(
         "--scenario",
         action="append",
-        choices=list(SCENARIOS),
-        help="Scenario(s) to run (defaults to all except stt_transcribe).",
+        help="Scenario name(s) to run (defaults to scenarios with default=true).",
     )
+    parser.add_argument("--all", action="store_true", help="Run all scenarios.")
     parser.add_argument("--model", default=RECOMMENDED_CHAT_MODEL)
     parser.add_argument("--tts-model", default=RECOMMENDED_TTS_MODEL)
     parser.add_argument("--image-model", default=RECOMMENDED_IMAGE_MODEL)
@@ -518,17 +518,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--legacy",
         action="store_true",
-        help="Run scenarios with use_interactions_api=False for comparison.",
+        help="Run with use_interactions_api=False for comparison.",
     )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit results as JSON.",
-    )
+    parser.add_argument("--json", action="store_true", help="Emit results as JSON.")
     return parser.parse_args(argv)
 
 
 async def _async_main(args: argparse.Namespace) -> int:
+    scenarios = load_scenarios(args.scenarios_file)
+    by_name = {s["name"]: s for s in scenarios}
+
+    if args.list:
+        for scenario in scenarios:
+            tag = "default" if scenario.get("default", True) else "opt-in"
+            print(
+                f"{scenario['name']} [{scenario['mode']}, {tag}] - {scenario.get('description', '')}"
+            )
+        return 0
+
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         print(
@@ -537,15 +544,21 @@ async def _async_main(args: argparse.Namespace) -> int:
         )
         return 2
 
-    selected = args.scenario or [name for name in SCENARIOS if name != "stt_transcribe"]
+    if args.scenario:
+        selected = [by_name[name] for name in args.scenario]
+    elif args.all:
+        selected = scenarios
+    else:
+        selected = [s for s in scenarios if s.get("default", True)]
+
     results: list[ScenarioResult] = []
-    for name in selected:
+    for scenario in selected:
         start = time.monotonic()
         try:
-            detail = await SCENARIOS[name](api_key, args)
+            detail = await _MODE_RUNNERS[scenario["mode"]](api_key, args, scenario)
             results.append(
                 ScenarioResult(
-                    name=name,
+                    name=scenario["name"],
                     passed=True,
                     duration_s=round(time.monotonic() - start, 2),
                     detail=detail,
@@ -554,7 +567,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         except Exception as err:  # noqa: BLE001
             results.append(
                 ScenarioResult(
-                    name=name,
+                    name=scenario["name"],
                     passed=False,
                     duration_s=round(time.monotonic() - start, 2),
                     detail=f"{type(err).__name__}: {err}",
@@ -573,12 +586,7 @@ async def _async_main(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for CLI execution."""
-    args = _parse_args(argv)
-    if args.list:
-        for name in SCENARIOS:
-            print(name)
-        return 0
-    return asyncio.run(_async_main(args))
+    return asyncio.run(_async_main(_parse_args(argv)))
 
 
 if __name__ == "__main__":
