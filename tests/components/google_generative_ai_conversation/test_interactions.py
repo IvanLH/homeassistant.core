@@ -1493,6 +1493,17 @@ async def test_convert_chat_log_to_interactions_steps_google_search_multiturn(
                         thought_signature=search_sig,
                     ),
                     PartDetails(
+                        part_type="native_step",
+                        index=1,
+                        length=0,
+                        native_step={
+                            "type": "google_search_result",
+                            "call_id": "call_491782",
+                            "result": [{"search_suggestions": "..."}],
+                            "signature": "res_sig_super_bowl_789",
+                        },
+                    ),
+                    PartDetails(
                         part_type="thought",
                         index=0,
                         length=0,
@@ -1509,7 +1520,7 @@ async def test_convert_chat_log_to_interactions_steps_google_search_multiturn(
 
     steps = convert_chat_log_to_interactions_steps(chat_log)
 
-    assert len(steps) == 5
+    assert len(steps) == 6
     assert steps[0] == interactions.UserInputStep(
         content=[interactions.TextContent(text="who won Super Bowl LX 2026?")]
     )
@@ -1524,17 +1535,22 @@ async def test_convert_chat_log_to_interactions_steps_google_search_multiturn(
         signature=search_sig,
         search_type="web_search",
     )
-    assert steps[2] == interactions.ThoughtStep(
+    assert steps[2] == interactions.GoogleSearchResultStep(
+        call_id="call_491782",
+        result=[interactions.GoogleSearchResult(search_suggestions="...")],
+        signature="res_sig_super_bowl_789",
+    )
+    assert steps[3] == interactions.ThoughtStep(
         signature=thought_sig,
     )
-    assert steps[3] == interactions.ModelOutputStep(
+    assert steps[4] == interactions.ModelOutputStep(
         content=[
             interactions.TextContent(
                 text="The **Seattle Seahawks** won Super Bowl LX on February 8, 2026."
             )
         ]
     )
-    assert steps[4] == interactions.UserInputStep(
+    assert steps[5] == interactions.UserInputStep(
         content=[interactions.TextContent(text="what is the score")]
     )
 
@@ -1852,3 +1868,75 @@ async def test_convert_chat_log_to_interactions_steps_multi_thought_and_search(
     assert steps[6] == interactions.UserInputStep(
         content=[interactions.TextContent(text="Any umbrella needed?")]
     )
+
+
+async def test_convert_chat_log_to_interactions_steps_native_step_roundtrip(
+    hass: HomeAssistant,
+) -> None:
+    """Test replaying non-HA URL context native_step entries back into SDK steps."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Summarize https://example.com")
+    )
+    chat_log.async_add_assistant_content_without_tools(
+        conversation.AssistantContent(
+            agent_id="test_agent",
+            content="Summary ready.",
+            native=ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="native_step",
+                        index=0,
+                        length=0,
+                        native_step={
+                            "type": "url_context_call",
+                            "id": "url_1",
+                            "arguments": {"urls": ["https://example.com"]},
+                            "signature": "url_call_sig",
+                        },
+                    ),
+                    PartDetails(
+                        part_type="native_step",
+                        index=0,
+                        length=0,
+                        native_step={
+                            "type": "url_context_result",
+                            "call_id": "url_1",
+                            "result": [
+                                {"url": "https://example.com", "status": "success"}
+                            ],
+                            "signature": "url_res_sig",
+                        },
+                    ),
+                ]
+            ),
+        )
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert steps == [
+        interactions.UserInputStep(
+            content=[interactions.TextContent(text="Summarize https://example.com")]
+        ),
+        interactions.URLContextCallStep(
+            id="url_1",
+            arguments=interactions.URLContextCallArguments(
+                urls=["https://example.com"]
+            ),
+            signature="url_call_sig",
+        ),
+        interactions.URLContextResultStep(
+            call_id="url_1",
+            result=[
+                interactions.URLContextResult(
+                    url="https://example.com",
+                    status="success",
+                )
+            ],
+            signature="url_res_sig",
+        ),
+        interactions.ModelOutputStep(
+            content=[interactions.TextContent(text="Summary ready.")]
+        ),
+    ]

@@ -11,6 +11,7 @@ from google.genai._gaos.errors import GenAiError
 from google.genai._interactions_errors import APIError as InteractionsAPIError
 from google.genai.errors import APIError
 import probatio
+from pydantic import TypeAdapter
 
 from homeassistant.components import conversation
 from homeassistant.exceptions import HomeAssistantError
@@ -642,6 +643,9 @@ def _find_tool_call(
     return None, None
 
 
+_NATIVE_STEP_ADAPTER: TypeAdapter[interactions.Step] = TypeAdapter(interactions.Step)
+
+
 def _convert_assistant_content_steps(
     content: conversation.AssistantContent,
 ) -> list[interactions.Step]:
@@ -679,6 +683,11 @@ def _convert_assistant_content_steps(
                 )
                 if func_tool:
                     steps.append(_create_function_call_step(func_tool))
+            case "native_step":
+                if detail.native_step is not None:
+                    steps.append(
+                        _NATIVE_STEP_ADAPTER.validate_python(detail.native_step)
+                    )
 
     if content.thinking_content and not any(
         isinstance(s, interactions.ThoughtStep) for s in steps
