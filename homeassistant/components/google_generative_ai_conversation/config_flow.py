@@ -464,28 +464,22 @@ async def google_generative_ai_config_option_schema(
         "field": CONF_RECOMMENDED,
         "value": False,
     }
-    supports_interactions_api = subentry_type in ("conversation", "ai_task_data")
     not_interactions_api: FieldCondition = {
         "field": CONF_USE_INTERACTIONS_API,
         "operator": ConditionOperator.NOT_EQ,
         "value": True,
     }
-    non_iapi_visibility: FieldCondition | list[FieldCondition] = (
-        [not_recommended, not_interactions_api]
-        if supports_interactions_api
-        else not_recommended
-    )
-    if supports_interactions_api:
-        schema[
-            data_entry_flow.Optional(
-                CONF_USE_INTERACTIONS_API,
-                description={
-                    "suggested_value": options.get(CONF_USE_INTERACTIONS_API),
-                },
-                default=RECOMMENDED_USE_INTERACTIONS_API,
-                visible=not_recommended,
-            )
-        ] = bool
+    non_iapi_visibility: list[FieldCondition] = [not_recommended, not_interactions_api]
+    schema[
+        data_entry_flow.Optional(
+            CONF_USE_INTERACTIONS_API,
+            description={
+                "suggested_value": options.get(CONF_USE_INTERACTIONS_API),
+            },
+            default=RECOMMENDED_USE_INTERACTIONS_API,
+            visible=not_recommended,
+        )
+    ] = bool
     schema.update(
         {
             data_entry_flow.Optional(

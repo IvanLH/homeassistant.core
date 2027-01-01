@@ -742,21 +742,30 @@ async def test_tts_interactions_api_audio_and_usage(
         usage=interactions.Usage(total_input_tokens=4, total_output_tokens=20),
     )
 
-    with (
-        patch("google.genai.models.AsyncModels.get"),
-        patch(
-            "homeassistant.components.google_generative_ai_conversation.Client",
-            return_value=MagicMock(
-                aio=MagicMock(
-                    interactions=MagicMock(
-                        create=AsyncMock(return_value=fake_interaction)
-                    ),
-                    models=MagicMock(get=AsyncMock()),
-                    aclose=AsyncMock(),
-                )
-            ),
-        ) as mock_client,
-    ):
+    from homeassistant.components.google_generative_ai_conversation.const import (  # noqa: PLC0415
+        SIGNAL_USAGE,
+    )
+    from homeassistant.components.google_generative_ai_conversation.entity import (  # noqa: PLC0415
+        TokenUsage,
+    )
+    from homeassistant.helpers.dispatcher import async_dispatcher_connect  # noqa: PLC0415
+
+    subentry_id = next(iter(config_entry.subentries))
+    usages: list[TokenUsage] = []
+    unsub = async_dispatcher_connect(
+        hass, SIGNAL_USAGE.format(subentry_id), usages.append
+    )
+
+    with patch(
+        "homeassistant.components.google_generative_ai_conversation.Client",
+        return_value=MagicMock(
+            aio=MagicMock(
+                interactions=MagicMock(create=AsyncMock(return_value=fake_interaction)),
+                models=MagicMock(get=AsyncMock()),
+                aclose=AsyncMock(),
+            )
+        ),
+    ) as mock_client:
         assert await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
 
@@ -764,16 +773,24 @@ async def test_tts_interactions_api_audio_and_usage(
         ext, data = await entity.async_get_tts_audio(
             "Hello world", "en-US", dict(entity.default_options)
         )
+    unsub()
 
     assert ext == "wav"
     assert data == wav_bytes
+    assert usages == [TokenUsage(input_tokens=4, output_tokens=20)]
     create_mock = mock_client.return_value.aio.interactions.create
     create_mock.assert_called_once()
     kwargs = create_mock.call_args.kwargs
+    assert kwargs["model"] == TEST_CHAT_MODEL
+    assert kwargs["input"] == "Hello world"
     assert kwargs["store"] is False
     assert kwargs["stream"] is False
+    assert "safety_settings" not in kwargs
+    assert kwargs["generation_config"]["speech_config"] == [
+        interactions.SpeechConfig(voice=entity.default_options["voice"])
+    ]
     assert kwargs["response_format"] == interactions.AudioResponseFormat(
-        type="audio", mime_type="audio/wav", delivery=None
+        type="audio", mime_type="audio/wav"
     )
 
 

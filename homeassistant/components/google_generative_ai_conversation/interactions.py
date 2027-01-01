@@ -143,7 +143,7 @@ def build_interaction_request(
     ) = None,
     default_max_tokens: int | None = None,
     speech_config: Sequence[interactions.SpeechConfig]
-    | Sequence[dict[str, Any]]
+    | Sequence[interactions.SpeechConfigParam]
     | None = None,
     transcription_config: interactions.TranscriptionConfigParam | None = None,
     include_safety_settings: bool = True,
@@ -153,6 +153,9 @@ def build_interaction_request(
 
     Always sets store=False for stateless conversation handling.
     """
+    if transcription_config is not None and speech_config is not None:
+        raise ValueError("Cannot provide both transcription_config and speech_config")
+
     options = options or {}
 
     request: dict[str, Any] = {
