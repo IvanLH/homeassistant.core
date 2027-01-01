@@ -7,7 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from freezegun import freeze_time
-from google.genai import Client
+from google.genai import Client, interactions
 from google.genai.types import (
     GenerateContentConfig,
     GenerateContentResponse,
@@ -34,6 +34,7 @@ from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_THINKING_LEVEL,
     CONF_TOP_K,
     CONF_TOP_P,
+    CONF_USE_INTERACTIONS_API,
 )
 from homeassistant.components.google_generative_ai_conversation.entity import (
     ERROR_GETTING_RESPONSE,
@@ -1525,3 +1526,116 @@ async def test_empty_reply_after_function_call(
 
     history = mock_create.call_args[1]["history"]
     assert all(content.parts for content in history)
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_conversation_interactions_api_basic(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test conversation uses Interactions API and reports token usage when enabled."""
+    subentry = next(
+        s
+        for s in mock_config_entry.subentries.values()
+        if s.subentry_type == "conversation"
+    )
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={**subentry.data, CONF_USE_INTERACTIONS_API: True},
+    )
+    await hass.async_block_till_done()
+
+    async def _stream():
+        yield interactions.StepStart(index=0, step=interactions.ModelOutputStep())
+        yield interactions.StepDelta(
+            index=0, delta=interactions.TextDelta(text="Hello from Interactions API!")
+        )
+        yield interactions.StepStop(
+            index=0,
+            usage=interactions.Usage(
+                total_input_tokens=12,
+                total_cached_tokens=2,
+                total_output_tokens=7,
+            ),
+        )
+
+    with patch.object(
+        mock_config_entry.runtime_data.aio.interactions,
+        "create",
+        new=AsyncMock(return_value=_stream()),
+    ) as mock_create:
+        result = await conversation.async_converse(
+            hass,
+            "Hi there",
+            None,
+            Context(),
+            agent_id="conversation.google_ai_conversation",
+            device_id="test_device",
+        )
+
+    assert result.response.response_type is intent.IntentResponseType.ACTION_DONE
+    assert (
+        result.response.as_dict()["speech"]["plain"]["speech"]
+        == "Hello from Interactions API!"
+    )
+    mock_create.assert_called_once()
+    kwargs = mock_create.call_args.kwargs
+    assert kwargs["store"] is False
+    assert kwargs["stream"] is True
+    assert "safety_settings" in kwargs
+    assert "system_instruction" in kwargs
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_conversation_interactions_api_gemma_no_system_instruction(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test Gemma models omit system_instruction and prepend prompt in Interactions API."""
+    subentry = next(
+        s
+        for s in mock_config_entry.subentries.values()
+        if s.subentry_type == "conversation"
+    )
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={
+            **subentry.data,
+            CONF_CHAT_MODEL: "models/gemma-4-27b",
+            CONF_USE_INTERACTIONS_API: True,
+        },
+    )
+    await hass.async_block_till_done()
+
+    async def _stream():
+        yield interactions.StepStart(index=0, step=interactions.ModelOutputStep())
+        yield interactions.StepDelta(
+            index=0, delta=interactions.TextDelta(text="Gemma reply")
+        )
+        yield interactions.StepStop(index=0)
+
+    with patch.object(
+        mock_config_entry.runtime_data.aio.interactions,
+        "create",
+        new=AsyncMock(return_value=_stream()),
+    ) as mock_create:
+        result = await conversation.async_converse(
+            hass,
+            "Hello Gemma",
+            None,
+            Context(),
+            agent_id="conversation.google_ai_conversation",
+            device_id="test_device",
+        )
+
+    assert result.response.as_dict()["speech"]["plain"]["speech"] == "Gemma reply"
+    kwargs = mock_create.call_args.kwargs
+    assert "system_instruction" not in kwargs
+    assert kwargs["input"][0] == interactions.UserInputStep(
+        content=[interactions.TextContent(text=kwargs["input"][0].content[0].text)]
+    )
+    assert kwargs["input"][1] == interactions.ModelOutputStep(
+        content=[interactions.TextContent(text="Ok")]
+    )

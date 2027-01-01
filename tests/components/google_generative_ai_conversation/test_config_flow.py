@@ -27,6 +27,7 @@ from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_TOP_K,
     CONF_TOP_P,
     CONF_USE_GOOGLE_SEARCH_TOOL,
+    CONF_USE_INTERACTIONS_API,
     CONF_VOICE,
     DEFAULT_AI_TASK_NAME,
     DEFAULT_CONVERSATION_NAME,
@@ -405,7 +406,7 @@ async def test_creating_subentry_custom_options(
         )
         await hass.async_block_till_done()
 
-    expected_options = options.copy()
+    expected_options = {CONF_USE_INTERACTIONS_API: False, **options}
     if CONF_PROMPT in expected_options:
         expected_options[CONF_PROMPT] = expected_options[CONF_PROMPT].strip()
     assert result2["type"] is FlowResultType.CREATE_ENTRY
@@ -520,6 +521,7 @@ async def test_creating_conversation_subentry_not_loaded(
                 CONF_SEXUAL_BLOCK_THRESHOLD: RECOMMENDED_HARM_BLOCK_THRESHOLD,
                 CONF_DANGEROUS_BLOCK_THRESHOLD: RECOMMENDED_HARM_BLOCK_THRESHOLD,
                 CONF_USE_GOOGLE_SEARCH_TOOL: RECOMMENDED_USE_GOOGLE_SEARCH_TOOL,
+                CONF_USE_INTERACTIONS_API: False,
             },
             None,
         ),
@@ -598,6 +600,7 @@ async def test_creating_conversation_subentry_not_loaded(
                 CONF_SEXUAL_BLOCK_THRESHOLD: RECOMMENDED_HARM_BLOCK_THRESHOLD,
                 CONF_DANGEROUS_BLOCK_THRESHOLD: RECOMMENDED_HARM_BLOCK_THRESHOLD,
                 CONF_USE_GOOGLE_SEARCH_TOOL: True,
+                CONF_USE_INTERACTIONS_API: False,
             },
             None,
         ),
@@ -1239,3 +1242,52 @@ async def test_tts_sampling_options_model_switch_and_reset(
     ]
     assert "temperature" not in config
     assert "thinkingConfig" not in config
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_interactions_api_hides_top_k_and_thinking_budget(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test top_k and thinking_budget are hidden when Interactions API is enabled."""
+    from homeassistant.helpers.field_visibility import is_field_visible  # noqa: PLC0415
+
+    with patch(
+        "google.genai.models.AsyncModels.list",
+        return_value=get_models_pager(),
+    ):
+        result = await hass.config_entries.subentries.async_init(
+            (mock_config_entry.entry_id, "conversation"),
+            context={"source": config_entries.SOURCE_USER},
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    schema_dict = result["data_schema"].schema
+    visibilities = {
+        key.schema: key.visible for key in schema_dict if hasattr(key, "visible")
+    }
+
+    assert is_field_visible(
+        visibilities[CONF_TOP_K],
+        {CONF_RECOMMENDED: False, CONF_USE_INTERACTIONS_API: False},
+    )
+    assert not is_field_visible(
+        visibilities[CONF_TOP_K],
+        {CONF_RECOMMENDED: False, CONF_USE_INTERACTIONS_API: True},
+    )
+    assert is_field_visible(
+        visibilities[CONF_THINKING_BUDGET],
+        {CONF_RECOMMENDED: False, CONF_USE_INTERACTIONS_API: False},
+    )
+    assert not is_field_visible(
+        visibilities[CONF_THINKING_BUDGET],
+        {CONF_RECOMMENDED: False, CONF_USE_INTERACTIONS_API: True},
+    )
+    assert is_field_visible(
+        visibilities[CONF_TEMPERATURE],
+        {CONF_RECOMMENDED: False, CONF_USE_INTERACTIONS_API: True},
+    )
+    assert is_field_visible(
+        visibilities[CONF_TOP_P],
+        {CONF_RECOMMENDED: False, CONF_USE_INTERACTIONS_API: True},
+    )
