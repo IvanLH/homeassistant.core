@@ -88,21 +88,21 @@
     },
     {
       "name": "conversation_google_search",
-      "description": "Google Search grounding with multi-turn follow-up signature replay.",
+      "description": "Google Search grounding with multi-turn follow-up grounded in turn 1 search history.",
       "mode": "conversation",
       "default": true,
       "enable_google_search": true,
       "turns": [
         {
-          "prompt": "Search the web for the capital of France.",
+          "prompt": "Search the web for who won Super Bowl LX in 2026 and where it was played.",
           "expect": {
-            "contains_all": ["paris"]
+            "contains_any": ["seahawks", "seattle"]
           }
         },
         {
-          "prompt": "What river runs through that city?",
+          "prompt": "Without searching again, which stadium hosted that game?",
           "expect": {
-            "contains_all": ["seine"]
+            "contains_any": ["levi", "santa clara"]
           }
         }
       ],
@@ -115,17 +115,6 @@
           { "type": "thought", "has_signature": true, "optional": true },
           { "type": "model_output" },
           { "type": "user_input" },
-          { "type": "thought", "has_signature": true, "optional": true },
-          {
-            "type": "google_search_call",
-            "has_signature": true,
-            "optional": true
-          },
-          {
-            "type": "google_search_result",
-            "has_signature": true,
-            "optional": true
-          },
           { "type": "thought", "has_signature": true, "optional": true },
           { "type": "model_output" }
         ]
