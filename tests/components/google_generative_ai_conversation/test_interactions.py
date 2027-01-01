@@ -1965,3 +1965,117 @@ async def test_convert_chat_log_to_interactions_steps_native_step_roundtrip(
             content=[interactions.TextContent(text="Summary ready.")]
         ),
     ]
+
+
+async def test_convert_chat_log_to_interactions_steps_mixed_order_and_thoughts(
+    hass: HomeAssistant,
+) -> None:
+    """Test mixed thought/function_call ordering and signature-only thought slicing."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.async_add_user_content(conversation.UserContent(content=""))
+    chat_log.content.append(
+        conversation.AssistantContent(
+            agent_id="test_agent",
+            thinking_content="First summary.",
+            tool_calls=[
+                llm.ToolInput(tool_name="fn_one", tool_args={"a": 1}, id="c1"),
+                llm.ToolInput(tool_name="fn_two", tool_args={"b": 2}, id="c2"),
+            ],
+            native=ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="thought",
+                        index=0,
+                        length=len("First summary."),
+                        thought_signature="sig_1",
+                    ),
+                    PartDetails(part_type="function_call", index=0),
+                    PartDetails(part_type="function_call", index=0),
+                    PartDetails(
+                        part_type="thought",
+                        index=0,
+                        length=0,
+                        thought_signature="sig_only",
+                    ),
+                    PartDetails(part_type="function_call", index=1),
+                ]
+            ),
+        )
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert steps == [
+        interactions.UserInputStep(content=[interactions.TextContent(text=" ")]),
+        interactions.ThoughtStep(
+            signature="sig_1",
+            summary=[interactions.TextContent(text="First summary.")],
+        ),
+        interactions.FunctionCallStep(id="c1", name="fn_one", arguments={"a": 1}),
+        interactions.FunctionCallStep(id="c2", name="fn_two", arguments={"b": 2}),
+        interactions.ThoughtStep(signature="sig_only", summary=None),
+    ]
+
+
+async def test_convert_chat_log_to_interactions_steps_fallbacks_and_id_isolation(
+    hass: HomeAssistant,
+) -> None:
+    """Test thinking/search fallbacks and non-search native_step id isolation."""
+    chat_log = conversation.ChatLog(hass, "test_conversation")
+    chat_log.content.append(
+        conversation.AssistantContent(
+            agent_id="test_agent",
+            thinking_content="Fallback thought",
+            tool_calls=[
+                llm.ToolInput(
+                    tool_name="google_search",
+                    tool_args={"queries": ["ha"]},
+                    id="gs_fallback",
+                    external=True,
+                ),
+                llm.ToolInput(
+                    tool_name="user_tool",
+                    tool_args={"x": 1},
+                    id="shared_id",
+                ),
+            ],
+            native=ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="native_step",
+                        index=0,
+                        length=0,
+                        native_step={
+                            "type": "url_context_call",
+                            "id": "shared_id",
+                            "arguments": {"urls": ["https://example.com"]},
+                        },
+                    )
+                ]
+            ),
+        )
+    )
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+
+    assert steps == [
+        interactions.URLContextCallStep(
+            id="shared_id",
+            arguments=interactions.URLContextCallArguments(
+                urls=["https://example.com"]
+            ),
+        ),
+        interactions.ThoughtStep(
+            summary=[interactions.TextContent(text="Fallback thought")]
+        ),
+        interactions.GoogleSearchCallStep(
+            id="gs_fallback",
+            arguments=interactions.GoogleSearchCallArguments(queries=["ha"]),
+            search_type="web_search",
+        ),
+        interactions.FunctionCallStep(
+            id="shared_id",
+            name="user_tool",
+            arguments={"x": 1},
+        ),
+    ]

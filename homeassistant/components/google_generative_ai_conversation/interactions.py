@@ -2,7 +2,6 @@
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-import datetime as dt
 import json
 from typing import Any, cast
 
@@ -40,6 +39,7 @@ from .entity import (
     ContentDetails,
     PartDetails,
     TokenUsage,
+    _validate_tool_results,
     resolve_thinking_level,
     supports_custom_sampling,
 )
@@ -541,17 +541,6 @@ async def transform_interactions_stream(
             usage_callback(TokenUsage.from_interaction_usage(last_usage))
 
 
-def _validate_tool_results(value: Any) -> Any:
-    """Recursively convert non-JSON-serializable types."""
-    if isinstance(value, (dt.time, dt.date)):
-        return value.isoformat()
-    if isinstance(value, list):
-        return [_validate_tool_results(item) for item in value]
-    if isinstance(value, dict):
-        return {k: _validate_tool_results(v) for k, v in value.items()}
-    return value
-
-
 def _convert_user_content_step(
     content: conversation.UserContent,
 ) -> interactions.UserInputStep:
@@ -563,18 +552,13 @@ def _convert_user_content_step(
 def _create_thought_step(
     detail: PartDetails,
     thinking_content: str | None,
-    single_thought: bool,
 ) -> interactions.ThoughtStep:
     """Create a ThoughtStep from PartDetails and thinking content."""
-    thought_text = ""
-    if thinking_content:
-        if detail.length > 0:
-            thought_text = thinking_content[detail.index : detail.index + detail.length]
-        elif single_thought:
-            thought_text = thinking_content
-        else:
-            thought_text = thinking_content[detail.index :]
-
+    thought_text = (
+        thinking_content[detail.index : detail.index + detail.length]
+        if thinking_content and detail.length > 0
+        else ""
+    )
     summary: list[interactions.ThoughtSummaryContent] | None = (
         [interactions.TextContent(text=thought_text)] if thought_text else None
     )
@@ -619,24 +603,20 @@ def _create_function_call_step(
 def _find_tool_call(
     tool_calls: list[llm.ToolInput] | None,
     index: int,
-    is_search: bool,
     handled_indices: set[int],
 ) -> tuple[int, llm.ToolInput] | tuple[None, None]:
-    """Find matching tool call by index or next available."""
+    """Find matching non-search tool call by index or next available."""
     if not tool_calls:
         return None, None
 
-    if 0 <= index < len(tool_calls):
+    if 0 <= index < len(tool_calls) and index not in handled_indices:
         cand = tool_calls[index]
-        if (cand.tool_name == "google_search") == is_search:
+        if cand.tool_name != "google_search":
             handled_indices.add(index)
             return index, cand
 
     for idx, cand in enumerate(tool_calls):
-        if (
-            idx not in handled_indices
-            and (cand.tool_name == "google_search") == is_search
-        ):
+        if idx not in handled_indices and cand.tool_name != "google_search":
             handled_indices.add(idx)
             return idx, cand
 
@@ -657,30 +637,28 @@ def _convert_assistant_content_steps(
         else []
     )
     handled_tool_indices: set[int] = set()
-    native_step_call_ids: set[str] = set()
-    single_thought = len([d for d in part_details if d.part_type == "thought"]) == 1
+    native_search_call_ids: set[str] = set()
 
     for detail in part_details:
         match detail.part_type:
             case "thought":
-                steps.append(
-                    _create_thought_step(
-                        detail, content.thinking_content, single_thought
-                    )
-                )
+                steps.append(_create_thought_step(detail, content.thinking_content))
             case "function_call":
                 _, func_tool = _find_tool_call(
-                    content.tool_calls, detail.index, False, handled_tool_indices
+                    content.tool_calls, detail.index, handled_tool_indices
                 )
                 if func_tool:
                     steps.append(_create_function_call_step(func_tool))
             case "native_step":
                 if detail.native_step is not None:
-                    steps.append(
-                        _NATIVE_STEP_ADAPTER.validate_python(detail.native_step)
+                    native_step = _NATIVE_STEP_ADAPTER.validate_python(
+                        detail.native_step
                     )
-                    if isinstance(step_id := detail.native_step.get("id"), str):
-                        native_step_call_ids.add(step_id)
+                    steps.append(native_step)
+                    if isinstance(native_step, interactions.GoogleSearchCallStep) and (
+                        native_step.id
+                    ):
+                        native_search_call_ids.add(native_step.id)
 
     if content.thinking_content and not any(
         isinstance(s, interactions.ThoughtStep) for s in steps
@@ -692,7 +670,10 @@ def _convert_assistant_content_steps(
 
     if content.tool_calls:
         for idx, tool_call in enumerate(content.tool_calls):
-            if idx in handled_tool_indices or tool_call.id in native_step_call_ids:
+            if idx in handled_tool_indices or (
+                tool_call.tool_name == "google_search"
+                and tool_call.id in native_search_call_ids
+            ):
                 continue
             if tool_call.tool_name == "google_search":
                 steps.append(_create_google_search_step(tool_call, None))
