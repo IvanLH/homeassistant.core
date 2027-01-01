@@ -1,0 +1,181 @@
+{
+  "scenarios": [
+    {
+      "name": "decide_noul_true",
+      "description": "Boolean (noul) question that should evaluate to high probability.",
+      "default": true,
+      "input": "The front porch camera detected a brown cardboard box placed by the door at 2:14 PM.",
+      "questions": {
+        "has_package": {
+          "type": "noul",
+          "instructions": "Is a package present on the porch?"
+        }
+      },
+      "expect": {
+        "usage_has_input_tokens": true,
+        "answers": {
+          "has_package": {
+            "type": "noul",
+            "min_noul": 0.7,
+            "min_confidence": 0.5
+          }
+        }
+      }
+    },
+    {
+      "name": "decide_noul_false",
+      "description": "Boolean (noul) question that should evaluate to low probability.",
+      "default": true,
+      "input": "The thermostat reports 72 F in the living room and all doors are closed.",
+      "questions": {
+        "is_water_leak": {
+          "type": "noul",
+          "instructions": "Does this report indicate an active water leak?"
+        }
+      },
+      "expect": {
+        "usage_has_input_tokens": true,
+        "answers": {
+          "is_water_leak": {
+            "type": "noul",
+            "max_noul": 0.3,
+            "min_confidence": 0.5
+          }
+        }
+      }
+    },
+    {
+      "name": "decide_choice",
+      "description": "Multiple-choice classification with probabilities and confidence.",
+      "default": true,
+      "input": "A courier in a uniform just set two boxes on the doormat and walked away.",
+      "questions": {
+        "event_type": {
+          "type": "choice",
+          "instructions": "What best describes this event?",
+          "criteria": {
+            "delivery": "A package or mail delivery.",
+            "visitor": "A person visiting the door.",
+            "false_alarm": "Lighting, wind, or animal movement."
+          }
+        }
+      },
+      "expect": {
+        "usage_has_input_tokens": true,
+        "answers": {
+          "event_type": {
+            "type": "choice",
+            "choice_equals": "delivery",
+            "min_confidence": 0.5,
+            "has_probabilities": true
+          }
+        }
+      }
+    },
+    {
+      "name": "decide_score",
+      "description": "Rubric score evaluation returning score, legend, and probabilities.",
+      "default": true,
+      "input": "The smoke detector in the kitchen is sounding and heavy smoke is visible.",
+      "questions": {
+        "urgency": {
+          "type": "score",
+          "instructions": "Rate the urgency of this alert.",
+          "criteria": [
+            "Low: routine activity.",
+            "Medium: worth checking soon.",
+            "High: immediate emergency."
+          ]
+        }
+      },
+      "expect": {
+        "usage_has_input_tokens": true,
+        "answers": {
+          "urgency": {
+            "type": "score",
+            "min_score": 1.2,
+            "max_score": 2.0,
+            "has_legend": true,
+            "has_probabilities": true
+          }
+        }
+      }
+    },
+    {
+      "name": "decide_mixed",
+      "description": "Combined noul, choice, and score questions in a single decide service call.",
+      "default": true,
+      "input": "The garage door has been open since 11:45 PM and no cars are moving.",
+      "questions": {
+        "needs_alert": {
+          "type": "noul",
+          "instructions": "Should the homeowner be alerted?"
+        },
+        "severity": {
+          "type": "choice",
+          "instructions": "Classify the security severity.",
+          "criteria": {
+            "info": "Routine or expected event.",
+            "warning": "Potentially forgotten door or minor issue.",
+            "critical": "Active intrusion or immediate danger."
+          }
+        },
+        "risk_score": {
+          "type": "score",
+          "instructions": "Rate the overnight risk level.",
+          "criteria": ["No risk", "Moderate risk", "High risk"]
+        }
+      },
+      "expect": {
+        "usage_has_input_tokens": true,
+        "answers": {
+          "needs_alert": {
+            "type": "noul",
+            "min_noul": 0.6
+          },
+          "severity": {
+            "type": "choice",
+            "choice_in": ["warning", "critical"],
+            "has_probabilities": true
+          },
+          "risk_score": {
+            "type": "score",
+            "min_score": 0.8,
+            "max_score": 2.0,
+            "has_legend": true,
+            "has_probabilities": true
+          }
+        }
+      }
+    },
+    {
+      "name": "decide_multimodal_image",
+      "description": "Multimodal image attachment passed via filename to decide service.",
+      "default": true,
+      "input": "Inspect the attached image.",
+      "image_rgb": [220, 30, 30],
+      "questions": {
+        "dominant_color": {
+          "type": "choice",
+          "instructions": "What is the dominant color of the image?",
+          "criteria": {
+            "red": "Mostly red.",
+            "green": "Mostly green.",
+            "blue": "Mostly blue."
+          }
+        }
+      },
+      "expect": {
+        "usage_has_input_tokens": true,
+        "answers": {
+          "dominant_color": {
+            "type": "choice",
+            "choice_equals": "red",
+            "min_confidence": 0.7,
+            "has_probabilities": true
+          }
+        }
+      }
+    }
+  ]
+}
