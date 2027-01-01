@@ -512,3 +512,69 @@ async def test_async_decide_entity_errors(
             questions={"q": {"type": "noul", "instructions": "Test?"}},
             entities=[{"entity_id": "sensor.temp", "include": ["image"]}],
         )
+
+
+@pytest.mark.usefixtures("mock_init_component")
+async def test_decide_service_global_include_and_overrides(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test flat entities list with global include and entity_options overrides."""
+    hass.states.async_set("camera.porch", "streaming")
+    hass.states.async_set(
+        "sensor.temp",
+        "68",
+        {"friendly_name": "Temp", "unit_of_measurement": "°F"},
+    )
+    hass.states.async_set(
+        "light.porch",
+        "on",
+        {"brightness": 120, "color_temp_kelvin": 3000},
+    )
+
+    mock_image = type(
+        "_Img", (), {"content": b"\xff\xd8\xff\xe0cam", "content_type": "image/jpeg"}
+    )()
+    mock_create = AsyncMock(
+        return_value=decisions.CreateDecisionResponse(
+            answers={"ok": decisions.NoulAnswer(type="noul", noul=0.8, confidence=0.9)}
+        )
+    )
+    mock_config_entry.runtime_data.aio.decisions.create = mock_create
+
+    with patch(
+        "homeassistant.components.google_generative_ai_conversation.decisions.camera.async_get_image",
+        return_value=mock_image,
+    ):
+        result = await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DECIDE,
+            {
+                "config_entry": mock_config_entry.entry_id,
+                "input": "Check all.",
+                "entities": ["camera.porch", "sensor.temp", "light.porch"],
+                "include": ["state", "image"],
+                "entity_options": {
+                    "light.porch": {
+                        "include": ["state"],
+                        "attributes": ["brightness"],
+                    }
+                },
+                "questions": {
+                    "ok": {"type": "noul", "instructions": "All good?"},
+                },
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+    assert result is not None
+    sent_input = mock_create.call_args.kwargs["input"]
+    assert isinstance(sent_input[0], interactions.ImageContent)
+    assert isinstance(sent_input[1], interactions.TextContent)
+    assert '"camera.porch"' in sent_input[1].text
+    assert isinstance(sent_input[2], interactions.TextContent)
+    assert '"sensor.temp"' in sent_input[2].text
+    assert isinstance(sent_input[3], interactions.TextContent)
+    assert '"brightness": 120' in sent_input[3].text
+    assert "color_temp_kelvin" not in sent_input[3].text

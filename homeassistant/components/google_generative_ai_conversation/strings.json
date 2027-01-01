@@ -249,6 +249,15 @@
     }
   },
   "selector": {
+    "decision_entity_part": {
+      "options": {
+        "attributes": "Attributes",
+        "image": "Image snapshot",
+        "last_changed": "Last changed",
+        "last_updated": "Last updated",
+        "state": "State"
+      }
+    },
     "thinking_level": {
       "options": {
         "auto": "Auto",
@@ -272,12 +281,20 @@
           "name": "Decision model"
         },
         "entities": {
-          "description": "Optional entities to include as input. Each item can be an entity ID string or a mapping with entity_id, include (state, attributes, last_changed, last_updated, image), and optional attributes filter.",
+          "description": "Optional entities to include as input.",
           "name": "Entities"
+        },
+        "entity_options": {
+          "description": "Optional per-entity overrides mapping entity_id to include parts and/or specific attributes.",
+          "name": "Entity options"
         },
         "filename": {
           "description": "Optional path(s) to local files (images, audio, video, documents) to include as input.",
           "name": "Filename"
+        },
+        "include": {
+          "description": "Parts to include for selected entities (image applies only to camera and image entities).",
+          "name": "Include parts"
         },
         "input": {
           "description": "The text context to evaluate.",

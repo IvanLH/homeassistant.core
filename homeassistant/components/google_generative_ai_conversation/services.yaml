@@ -38,9 +38,25 @@ decide:
           multiple: true
     entities:
       required: false
+      selector:
+        entity:
+          multiple: true
+    include:
+      required: false
+      selector:
+        select:
+          multiple: true
+          translation_key: decision_entity_part
+          options:
+            - state
+            - attributes
+            - last_changed
+            - last_updated
+            - image
+    entity_options:
+      required: false
       example: |
-        - camera.front_porch
-        - entity_id: light.porch
+        light.porch:
           include:
             - state
             - last_changed
