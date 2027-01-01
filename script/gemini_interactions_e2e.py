@@ -145,6 +145,80 @@ def _check_text_expectations(
             )
 
 
+def _step_text(step: Any) -> str:
+    """Return concatenated text content from an interaction step, if any."""
+    content = getattr(step, "content", None)
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        part.text for part in content if isinstance(getattr(part, "text", None), str)
+    )
+
+
+def _summarize_step(step: Any) -> dict[str, Any]:
+    """Build a compact summary dict for an interaction step."""
+    summary: dict[str, Any] = {"type": getattr(step, "type", type(step).__name__)}
+    if hasattr(step, "signature"):
+        summary["has_signature"] = bool(step.signature)
+    if name := getattr(step, "name", None):
+        summary["name"] = name
+    return summary
+
+
+def _step_matches(step: Any, spec: dict[str, Any]) -> bool:
+    """Return whether a single interaction step matches a JSON history spec."""
+    if getattr(step, "type", None) != spec["type"]:
+        return False
+    if "has_signature" in spec and (
+        bool(getattr(step, "signature", None)) is not bool(spec["has_signature"])
+    ):
+        return False
+    if "name" in spec and getattr(step, "name", None) != spec["name"]:
+        return False
+    if "contains" in spec and spec["contains"].lower() not in _step_text(step).lower():
+        return False
+    return True
+
+
+def _check_history_expectations(
+    hass: HomeAssistant,
+    conv_id: str,
+    expected_history: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Assert the ordered Interaction steps derived from the saved ChatLog."""
+    from homeassistant.components.conversation.chat_log import DATA_CHAT_LOGS  # noqa: PLC0415
+    from homeassistant.components.google_generative_ai_conversation.interactions import (  # noqa: PLC0415
+        convert_chat_log_to_interactions_steps,
+    )
+
+    chat_log = hass.data.get(DATA_CHAT_LOGS, {}).get(conv_id)
+    if chat_log is None:
+        raise AssertionError(f"No ChatLog found for conversation_id={conv_id!r}")
+
+    steps = convert_chat_log_to_interactions_steps(chat_log)
+    summaries = [_summarize_step(step) for step in steps]
+
+    step_idx = 0
+    for spec_idx, spec in enumerate(expected_history):
+        if step_idx < len(steps) and _step_matches(steps[step_idx], spec):
+            step_idx += 1
+            continue
+        if spec.get("optional"):
+            continue
+        raise AssertionError(
+            f"History mismatch at expected[{spec_idx}]={spec!r} "
+            f"(actual step index {step_idx}); actual={summaries!r}"
+        )
+
+    if step_idx != len(steps):
+        raise AssertionError(
+            f"History had {len(steps) - step_idx} unexpected trailing step(s); "
+            f"expected={expected_history!r}, actual={summaries!r}"
+        )
+
+    return summaries
+
+
 async def _create_config_entry(
     hass: HomeAssistant,
     api_key: str,
@@ -354,9 +428,21 @@ async def _run_conversation(
             replies.append(reply)
             if expect := turn.get("expect"):
                 _check_text_expectations(reply, expect, tool.calls if tool else None)
-        return f"conv_id={conv_id}, replies={replies!r}" + (
-            f", tool_calls={tool.calls!r}" if tool else ""
-        )
+        history_summary: list[dict[str, Any]] | None = None
+        if (
+            not args.legacy
+            and conv_id is not None
+            and (expected_history := scenario.get("expect", {}).get("history"))
+        ):
+            history_summary = _check_history_expectations(
+                hass, conv_id, expected_history
+            )
+        detail = f"conv_id={conv_id}, replies={replies!r}"
+        if tool:
+            detail += f", tool_calls={tool.calls!r}"
+        if history_summary is not None:
+            detail += f", history={history_summary!r}"
+        return detail
 
     return await _with_hass(
         api_key,
