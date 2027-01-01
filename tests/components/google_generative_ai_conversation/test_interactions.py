@@ -2233,7 +2233,7 @@ def test_extract_output_image_missing() -> None:
         output_text="No image here",
     )
 
-    with pytest.raises(ValueError, match="Interaction did not contain an output image"):
+    with pytest.raises(ValueError, match="Interaction did not contain output image"):
         extract_output_image(interaction)
 
 
