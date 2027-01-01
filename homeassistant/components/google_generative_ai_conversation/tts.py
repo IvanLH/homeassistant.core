@@ -292,7 +292,9 @@ class GoogleGenerativeAITextToSpeechEntity(
     def supported_options(self) -> list[str]:
         """Return the options supported by the configured model."""
         model = self.subentry.data.get(CONF_CHAT_MODEL, RECOMMENDED_TTS_MODEL)
-        if supports_speech_metadata(model):
+        if supports_speech_metadata(model) and not self.subentry.data.get(
+            CONF_USE_INTERACTIONS_API, RECOMMENDED_USE_INTERACTIONS_API
+        ):
             return [
                 TextToSpeechCommonOption.VOICE,
                 GoogleGenerativeAITextToSpeechOption.STYLE,
@@ -399,6 +401,10 @@ class GoogleGenerativeAITextToSpeechEntity(
         options: dict[str, Any],
     ) -> TtsAudioType:
         """Load TTS audio file using the Interactions API."""
+        from google.genai import interactions  # noqa: PLC0415
+        from google.genai._gaos.errors import GenAiError  # noqa: PLC0415
+        from google.genai._interactions_errors import APIError as InteractionsAPIError  # noqa: PLC0415
+
         from .interactions import (  # noqa: PLC0415
             build_interaction_request,
             extract_output_audio,
@@ -410,7 +416,10 @@ class GoogleGenerativeAITextToSpeechEntity(
             input_content=message,
             options=self.subentry.data,
             response_format=format_audio_response_format(mime_type="audio/wav"),
-            speech_config=[{"voice": options[TextToSpeechCommonOption.VOICE]}],
+            speech_config=[
+                interactions.SpeechConfig(voice=options[TextToSpeechCommonOption.VOICE])
+            ],
+            include_safety_settings=False,
             stream=False,
         )
         try:
@@ -418,7 +427,14 @@ class GoogleGenerativeAITextToSpeechEntity(
             if (usage := interaction.usage) is not None:
                 self._async_report_usage(TokenUsage.from_interaction_usage(usage))
             data, mime_type = extract_output_audio(interaction)
-        except (APIError, ClientError, ValueError, TypeError) as exc:
+        except (
+            APIError,
+            InteractionsAPIError,
+            GenAiError,
+            ClientError,
+            ValueError,
+            TypeError,
+        ) as exc:
             # pylint: disable-next=home-assistant-log-and-raise
             LOGGER.error("Error during TTS: %s", exc, exc_info=True)
             raise HomeAssistantError(exc) from exc

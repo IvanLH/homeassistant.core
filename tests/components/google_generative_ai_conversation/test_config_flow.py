@@ -406,11 +406,7 @@ async def test_creating_subentry_custom_options(
         )
         await hass.async_block_till_done()
 
-    expected_options = (
-        {CONF_USE_INTERACTIONS_API: False, **options}
-        if subentry_type in ("conversation", "ai_task_data")
-        else options
-    )
+    expected_options = {CONF_USE_INTERACTIONS_API: False, **options}
     if CONF_PROMPT in expected_options:
         expected_options[CONF_PROMPT] = expected_options[CONF_PROMPT].strip()
     assert result2["type"] is FlowResultType.CREATE_ENTRY

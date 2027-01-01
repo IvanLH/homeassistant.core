@@ -2238,7 +2238,7 @@ def test_extract_output_image_missing() -> None:
         output_text="No image here",
     )
 
-    with pytest.raises(ValueError, match="Interaction did not contain an output image"):
+    with pytest.raises(ValueError, match="Interaction did not contain output image"):
         extract_output_image(interaction)
 
 
@@ -2618,3 +2618,39 @@ async def test_attachment_mime_normalization_and_empty_user_content(
         chat_log, prepared_attachments=prepared
     )
     assert steps == [interactions.UserInputStep(content=[prepared["csv_1"]])]
+
+
+def test_build_interaction_request_audio_modes() -> None:
+    """Test speech_config, transcription_config, include_safety_settings, and conflict."""
+    tts_req = build_interaction_request(
+        model="models/gemini-3.8-flash-tts",
+        input_content="Say hi",
+        speech_config=[{"voice": "Kore"}],
+        include_safety_settings=False,
+        stream=False,
+    )
+    assert "safety_settings" not in tts_req
+    assert tts_req["generation_config"]["speech_config"] == [{"voice": "Kore"}]
+    assert "max_output_tokens" not in tts_req["generation_config"]
+
+    stt_req = build_interaction_request(
+        model="models/gemini-3.5-transcribe",
+        input_content="audio",
+        transcription_config={"language_codes": ["en-US"]},
+        include_safety_settings=False,
+        stream=False,
+    )
+    assert "safety_settings" not in stt_req
+    assert stt_req["generation_config"] == {
+        "transcription_config": {"language_codes": ["en-US"]}
+    }
+
+    with pytest.raises(
+        ValueError, match="Cannot provide both transcription_config and speech_config"
+    ):
+        build_interaction_request(
+            model="models/gemini-3.8-flash-tts",
+            input_content="hi",
+            speech_config=[{"voice": "Kore"}],
+            transcription_config={"language_codes": ["en-US"]},
+        )

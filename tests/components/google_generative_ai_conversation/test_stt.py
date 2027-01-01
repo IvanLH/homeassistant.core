@@ -704,11 +704,15 @@ async def test_stt_process_audio_stream_interactions_option_enabled(
     config_entry.add_to_hass(hass)
     config_entry.runtime_data = mock_genai_client
 
+    from homeassistant.components.google_generative_ai_conversation.const import (  # noqa: PLC0415
+        CONF_USE_INTERACTIONS_API,
+    )
+
     sub_entry = ConfigSubentry(
         data={
             CONF_CHAT_MODEL: TEST_CHAT_MODEL,
             CONF_PROMPT: TEST_PROMPT,
-            "use_interactions_api": True,
+            CONF_USE_INTERACTIONS_API: True,
         },
         subentry_type="stt",
         title="Google AI STT",
@@ -740,6 +744,7 @@ async def test_stt_process_audio_stream_interactions_option_enabled(
     assert call_kwargs["store"] is False
     assert call_kwargs["stream"] is False
     assert "safety_settings" in call_kwargs
+    assert "generation_config" in call_kwargs
     text_part, audio_part = call_kwargs["input"]
     assert isinstance(text_part, interactions.TextContent)
     assert TEST_PROMPT in text_part.text
