@@ -2020,7 +2020,7 @@ async def test_convert_chat_log_to_interactions_steps_mixed_order_and_thoughts(
 async def test_convert_chat_log_to_interactions_steps_fallbacks_and_id_isolation(
     hass: HomeAssistant,
 ) -> None:
-    """Test thinking/search fallbacks and non-search native_step id isolation."""
+    """Test thinking fallback, skipping search without native_step, and id isolation."""
     chat_log = conversation.ChatLog(hass, "test_conversation")
     chat_log.content.append(
         conversation.AssistantContent(
@@ -2067,11 +2067,6 @@ async def test_convert_chat_log_to_interactions_steps_fallbacks_and_id_isolation
         ),
         interactions.ThoughtStep(
             summary=[interactions.TextContent(text="Fallback thought")]
-        ),
-        interactions.GoogleSearchCallStep(
-            id="gs_fallback",
-            arguments=interactions.GoogleSearchCallArguments(queries=["ha"]),
-            search_type="web_search",
         ),
         interactions.FunctionCallStep(
             id="shared_id",

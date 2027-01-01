@@ -568,26 +568,6 @@ def _create_thought_step(
     )
 
 
-def _create_google_search_step(
-    tool_call: llm.ToolInput,
-    signature: str | None,
-) -> interactions.GoogleSearchCallStep:
-    """Create a GoogleSearchCallStep from ToolInput."""
-    queries = (
-        list(tool_call.tool_args["queries"])
-        if isinstance(tool_call.tool_args, dict)
-        and "queries" in tool_call.tool_args
-        and tool_call.tool_args["queries"] is not None
-        else None
-    )
-    return interactions.GoogleSearchCallStep(
-        id=tool_call.id,
-        arguments=interactions.GoogleSearchCallArguments(queries=queries),
-        signature=signature,
-        search_type="web_search",
-    )
-
-
 def _create_function_call_step(
     tool_call: llm.ToolInput,
 ) -> interactions.FunctionCallStep:
@@ -637,7 +617,6 @@ def _convert_assistant_content_steps(
         else []
     )
     handled_tool_indices: set[int] = set()
-    native_search_call_ids: set[str] = set()
 
     for detail in part_details:
         match detail.part_type:
@@ -655,10 +634,6 @@ def _convert_assistant_content_steps(
                         detail.native_step
                     )
                     steps.append(native_step)
-                    if isinstance(native_step, interactions.GoogleSearchCallStep) and (
-                        native_step.id
-                    ):
-                        native_search_call_ids.add(native_step.id)
 
     if content.thinking_content and not any(
         isinstance(s, interactions.ThoughtStep) for s in steps
@@ -670,15 +645,9 @@ def _convert_assistant_content_steps(
 
     if content.tool_calls:
         for idx, tool_call in enumerate(content.tool_calls):
-            if idx in handled_tool_indices or (
-                tool_call.tool_name == "google_search"
-                and tool_call.id in native_search_call_ids
-            ):
+            if idx in handled_tool_indices or tool_call.tool_name == "google_search":
                 continue
-            if tool_call.tool_name == "google_search":
-                steps.append(_create_google_search_step(tool_call, None))
-            else:
-                steps.append(_create_function_call_step(tool_call))
+            steps.append(_create_function_call_step(tool_call))
             handled_tool_indices.add(idx)
 
     if content.content:
