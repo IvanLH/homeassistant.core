@@ -6,7 +6,9 @@ import json
 from typing import Any, cast
 
 from google.genai import interactions
-from google.genai.errors import APIError, ClientError
+from google.genai._gaos.errors import GenAiError
+from google.genai._interactions_errors import APIError as InteractionsAPIError
+from google.genai.errors import APIError
 import probatio
 
 from homeassistant.components import conversation
@@ -208,20 +210,39 @@ def _parse_tool_args(args_str: str, args_dict: dict[str, Any] | None) -> dict[st
     return {}
 
 
+def _has_token_usage(usage: interactions.Usage | None) -> bool:
+    """Return True if usage contains at least one non-None token count."""
+    return usage is not None and any(
+        val is not None
+        for val in (
+            usage.total_input_tokens,
+            usage.total_cached_tokens,
+            usage.total_output_tokens,
+        )
+    )
+
+
 def _extract_usage(
     event: interactions.InteractionSSEEvent,
 ) -> interactions.Usage | None:
     """Extract token usage from an interactions SSE event, if present."""
     match event:
-        case interactions.StepDelta(metadata=metadata) if (
-            metadata and metadata.total_usage
+        case interactions.StepDelta(metadata=metadata) if metadata and _has_token_usage(
+            metadata.total_usage
         ):
             return metadata.total_usage
         case interactions.StepStop(step_usage=step_usage, usage=stop_usage):
-            return step_usage or stop_usage
-        case interactions.InteractionStatusUpdate(usage=status_usage) if status_usage:
+            if _has_token_usage(stop_usage):
+                return stop_usage
+            if _has_token_usage(step_usage):
+                return step_usage
+        case interactions.InteractionStatusUpdate(usage=status_usage) if (
+            _has_token_usage(status_usage)
+        ):
             return status_usage
-        case interactions.InteractionCompletedEvent(interaction=interaction):
+        case interactions.InteractionCompletedEvent(interaction=interaction) if (
+            _has_token_usage(interaction.usage)
+        ):
             return interaction.usage
     return None
 
@@ -272,7 +293,6 @@ class _StreamState:
     """State tracked while streaming an interaction."""
 
     part_details: list[PartDetails] = field(default_factory=list)
-    content_index: int = 0
     thinking_content_index: int = 0
     tool_call_index: int = 0
 
@@ -289,20 +309,29 @@ class _StreamState:
     current_native_step: dict[str, Any] | None = None
 
 
+def _merge_mapping_recursive(
+    target: dict[str, Any], updates: Mapping[str, Any]
+) -> None:
+    """Recursively merge delta dict updates into target."""
+    for key, value in updates.items():
+        existing = target.get(key)
+        if isinstance(existing, list) and isinstance(value, list):
+            existing.extend(value)
+        elif isinstance(existing, dict) and isinstance(value, dict):
+            _merge_mapping_recursive(existing, value)
+        elif isinstance(existing, str) and existing and value == "":
+            continue
+        else:
+            target[key] = value
+
+
 def _merge_native_step_delta(
     step_data: dict[str, Any], delta: interactions.StepDeltaData
 ) -> None:
     """Merge a step delta payload into an accumulated native step dict."""
     delta_data = delta.model_dump(exclude_none=True)
     delta_data.pop("type", None)
-    for key, value in delta_data.items():
-        existing = step_data.get(key)
-        if isinstance(existing, list) and isinstance(value, list):
-            existing.extend(value)
-        elif isinstance(existing, dict) and isinstance(value, dict):
-            existing.update(value)
-        else:
-            step_data[key] = value
+    _merge_mapping_recursive(step_data, delta_data)
 
 
 def _flush_active_thought(state: _StreamState) -> None:
@@ -353,7 +382,6 @@ def _handle_step_delta(
     match delta:
         case interactions.TextDelta(text=text) if text:
             _flush_active_thought(state)
-            state.content_index += len(text)
             return {"content": text}
 
         case interactions.ThoughtSummaryDelta(
@@ -395,6 +423,12 @@ def _handle_step_stop(
         tool_args = _parse_tool_args(
             state.current_tool_args_str, state.current_tool_args_dict
         )
+        state.part_details.append(
+            PartDetails(
+                part_type="function_call",
+                index=state.tool_call_index,
+            )
+        )
         delta: conversation.AssistantContentDeltaDict = {
             "tool_calls": [
                 llm.ToolInput(
@@ -414,6 +448,7 @@ def _handle_step_stop(
     if state.current_native_step is not None:
         step_data = state.current_native_step
         state.current_native_step = None
+        # List order in part_details preserves chronology; index pairs tool calls.
         state.part_details.append(
             PartDetails(
                 part_type="native_step",
@@ -466,26 +501,38 @@ async def transform_interactions_stream(
 
             _check_event_error(event)
 
-            if new_message:
-                yield {"role": "assistant"}
-                new_message = False
-
             match event:
                 case interactions.StepStart(step=step):
+                    if new_message:
+                        yield {"role": "assistant"}
+                        new_message = False
                     _handle_step_start(step, state)
                 case interactions.StepDelta(delta=delta):
+                    if new_message:
+                        yield {"role": "assistant"}
+                        new_message = False
                     if out_delta := _handle_step_delta(delta, state):
                         yield out_delta
                 case interactions.StepStop():
                     if out_delta := _handle_step_stop(state):
                         yield out_delta
 
-        _flush_active_thought(state)
+        if out_delta := _handle_step_stop(state):
+            if new_message:
+                yield {"role": "assistant"}
+                new_message = False
+            yield out_delta
         if state.part_details:
+            if new_message:
+                yield {"role": "assistant"}
             yield {"native": ContentDetails(part_details=state.part_details)}
 
-    except (APIError, ClientError, ValueError) as err:
-        message = err.message if isinstance(err, APIError) else type(err).__name__
+    except (APIError, InteractionsAPIError, GenAiError, ValueError) as err:
+        message = (
+            err.message
+            if isinstance(err, (APIError, InteractionsAPIError))
+            else type(err).__name__
+        )
         raise HomeAssistantError(f"{ERROR_GETTING_RESPONSE}: {message}") from err
     finally:
         if last_usage is not None and usage_callback is not None:

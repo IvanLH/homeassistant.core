@@ -343,7 +343,6 @@ def test_build_interaction_request_defaults_and_stream_false() -> None:
     assert req_override["generation_config"]["max_output_tokens"] == 999
 
 
-
 async def _async_iter_events(
     events: list[interactions.InteractionSSEEvent],
 ):
@@ -539,6 +538,14 @@ async def test_transform_interactions_stream_tool_calls() -> None:
                     id="call_2",
                 )
             ]
+        },
+        {
+            "native": ContentDetails(
+                part_details=[
+                    PartDetails(part_type="function_call", index=0),
+                    PartDetails(part_type="function_call", index=1),
+                ]
+            )
         },
     ]
 
@@ -822,7 +829,11 @@ async def test_transform_interactions_stream_gemini_3_flash_userland_tool(
                 index=0,
                 length=0,
                 thought_signature=thought_sig,
-            )
+            ),
+            PartDetails(
+                part_type="function_call",
+                index=0,
+            ),
         ]
     )
 
@@ -1219,3 +1230,197 @@ async def test_transform_interactions_stream_native_step_url_context(
             ),
         ]
     )
+
+
+async def test_transform_interactions_stream_invalid_tool_args() -> None:
+    """Test invalid and non-dict JSON tool arguments fall back to empty dict."""
+    chat_log = MagicMock()
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            step=interactions.FunctionCallStep(id="c1", name="fn_bad", arguments={}),
+        ),
+        interactions.StepDelta(
+            index=0, delta=interactions.ArgumentsDelta(arguments="{not-json")
+        ),
+        interactions.StepStop(index=0),
+        interactions.StepStart(
+            index=1,
+            step=interactions.FunctionCallStep(id="c2", name="fn_list", arguments={}),
+        ),
+        interactions.StepDelta(
+            index=1, delta=interactions.ArgumentsDelta(arguments="[1, 2]")
+        ),
+        interactions.StepStop(index=1),
+    ]
+    deltas = [
+        d
+        async for d in transform_interactions_stream(
+            chat_log, _async_iter_events(events)
+        )
+    ]
+    assert deltas[1] == {
+        "tool_calls": [llm.ToolInput(tool_name="fn_bad", tool_args={}, id="c1")]
+    }
+    assert deltas[2] == {
+        "tool_calls": [llm.ToolInput(tool_name="fn_list", tool_args={}, id="c2")]
+    }
+
+
+async def test_transform_interactions_stream_recursive_delta_and_eof_flush() -> None:
+    """Test recursive nested dict/list delta merge, empty-string guard, and EOF flush."""
+    chat_log = MagicMock()
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(
+            index=0,
+            step=interactions.GoogleSearchCallStep(
+                id="gs1",
+                arguments=interactions.GoogleSearchCallArguments(queries=["first"]),
+                signature="sig-keep",
+            ),
+        ),
+        interactions.StepDelta(
+            index=0,
+            delta=interactions.GoogleSearchCallDelta(
+                arguments=interactions.GoogleSearchCallArguments(queries=["second"]),
+                signature="",
+            ),
+        ),
+    ]
+    deltas = [
+        d
+        async for d in transform_interactions_stream(
+            chat_log, _async_iter_events(events)
+        )
+    ]
+    assert deltas == [
+        {"role": "assistant"},
+        {
+            "tool_calls": [
+                llm.ToolInput(
+                    tool_name="google_search",
+                    tool_args={"queries": ["first", "second"]},
+                    id="gs1",
+                    external=True,
+                )
+            ]
+        },
+        {
+            "native": ContentDetails(
+                part_details=[
+                    PartDetails(
+                        part_type="native_step",
+                        index=0,
+                        length=0,
+                        native_step={
+                            "type": "google_search_call",
+                            "id": "gs1",
+                            "arguments": {"queries": ["first", "second"]},
+                            "signature": "sig-keep",
+                        },
+                    )
+                ]
+            )
+        },
+    ]
+
+
+async def test_transform_interactions_stream_error_defers_role_and_wraps() -> None:
+    """Test error after InteractionCreatedEvent does not emit role delta."""
+    chat_log = MagicMock()
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.InteractionCreatedEvent(
+            interaction=interactions.InteractionSseEventInteraction(
+                id="i1",
+                status="in_progress",
+                model="gemini-3.8-flash",
+                object="interaction",
+            )
+        ),
+        interactions.ErrorEvent(
+            event_type="error",
+            error=interactions.Error(message="boom"),
+        ),
+    ]
+    collected: list[conversation.AssistantContentDeltaDict] = []
+
+    async def _drain() -> None:
+        collected.extend(
+            [
+                delta
+                async for delta in transform_interactions_stream(
+                    chat_log, _async_iter_events(events)
+                )
+            ]
+        )
+
+    with pytest.raises(HomeAssistantError, match="boom"):
+        await _drain()
+    assert collected == []
+
+    class _RaisingStream:
+        def __aiter__(self) -> _RaisingStream:
+            return self
+
+        async def __anext__(self) -> interactions.InteractionSSEEvent:
+            raise ValueError("bad chunk")
+
+    with pytest.raises(HomeAssistantError, match="ValueError"):
+        async for _ in transform_interactions_stream(chat_log, _RaisingStream()):
+            pass
+
+
+async def test_transform_interactions_stream_usage_priority_and_partial() -> None:
+    """Test StepStop prefers cumulative usage and ignores all-None usage."""
+    chat_log = MagicMock()
+    reported: list[TokenUsage] = []
+    events: list[interactions.InteractionSSEEvent] = [
+        interactions.StepStart(index=0, step=interactions.ModelOutputStep()),
+        interactions.StepDelta(index=0, delta=interactions.TextDelta(text="Hi")),
+        interactions.StepStop(
+            index=0,
+            step_usage=interactions.Usage(total_input_tokens=1, total_output_tokens=2),
+            usage=interactions.Usage(
+                total_input_tokens=10, total_cached_tokens=3, total_output_tokens=5
+            ),
+        ),
+        interactions.InteractionStatusUpdate(
+            interaction_id="i1",
+            status="in_progress",
+            usage=interactions.Usage(),
+        ),
+    ]
+    _ = [
+        d
+        async for d in transform_interactions_stream(
+            chat_log, _async_iter_events(events), reported.append
+        )
+    ]
+    assert reported == [
+        TokenUsage(input_tokens=10, cached_input_tokens=3, output_tokens=5)
+    ]
+    chat_log.async_trace.assert_called_once_with(
+        {
+            "stats": {
+                "input_tokens": 10,
+                "cached_input_tokens": 3,
+                "output_tokens": 5,
+            }
+        }
+    )
+
+    chat_log_partial = MagicMock()
+    partial_events: list[interactions.InteractionSSEEvent] = [
+        interactions.InteractionStatusUpdate(
+            interaction_id="i2",
+            status="in_progress",
+            usage=interactions.Usage(total_input_tokens=7, total_output_tokens=None),
+        ),
+    ]
+    _ = [
+        d
+        async for d in transform_interactions_stream(
+            chat_log_partial, _async_iter_events(partial_events)
+        )
+    ]
+    chat_log_partial.async_trace.assert_not_called()
