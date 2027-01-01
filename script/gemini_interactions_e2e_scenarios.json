@@ -12,7 +12,14 @@
             "contains_all": ["pong"]
           }
         }
-      ]
+      ],
+      "expect": {
+        "history": [
+          { "type": "user_input" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "model_output" }
+        ]
+      }
     },
     {
       "name": "conversation_multiturn",
@@ -29,7 +36,17 @@
             "contains_all": ["pineapple"]
           }
         }
-      ]
+      ],
+      "expect": {
+        "history": [
+          { "type": "user_input" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "model_output" },
+          { "type": "user_input" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "model_output" }
+        ]
+      }
     },
     {
       "name": "conversation_tool",
@@ -54,7 +71,20 @@
             "contains_all": ["paris"]
           }
         }
-      ]
+      ],
+      "expect": {
+        "history": [
+          { "type": "user_input" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "function_call", "name": "get_e2e_weather" },
+          { "type": "function_result", "name": "get_e2e_weather" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "model_output" },
+          { "type": "user_input" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "model_output" }
+        ]
+      }
     },
     {
       "name": "conversation_google_search",
@@ -75,7 +105,25 @@
             "contains_all": ["seine"]
           }
         }
-      ]
+      ],
+      "expect": {
+        "history": [
+          { "type": "user_input" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "google_search_call", "has_signature": true },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "model_output" },
+          { "type": "user_input" },
+          { "type": "thought", "has_signature": true, "optional": true },
+          {
+            "type": "google_search_call",
+            "has_signature": true,
+            "optional": true
+          },
+          { "type": "thought", "has_signature": true, "optional": true },
+          { "type": "model_output" }
+        ]
+      }
     },
     {
       "name": "ai_task_data",
