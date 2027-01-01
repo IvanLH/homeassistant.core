@@ -15,12 +15,9 @@ from homeassistant.components.google_generative_ai_conversation.const import (
     CONF_DECISION_INSTRUCTIONS,
     CONF_DECISION_MODEL,
     CONF_DECISION_TYPE,
-<<<<<<< HEAD
+    CONF_INPUT_ENTITIES,
     CONF_MIN_REFRESH_INTERVAL,
     CONF_REFRESH_INTERVAL,
-=======
-    CONF_INPUT_ENTITIES,
->>>>>>> 3ff6dc27 (Add multi-step entity input wizard to decision subentry flow)
     CONF_WATCHED_ENTITIES,
     DOMAIN,
     RECOMMENDED_DECISION_MODEL,
@@ -300,7 +297,8 @@ async def test_decision_subentry_flow_validation_and_create(
             CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
             CONF_DECISION_TYPE: "choice",
             CONF_DECISION_INSTRUCTIONS: "Pick one",
-            CONF_DECISION_INPUT_TEMPLATE: "hello",
+            "triggers": {},
+            "payload": {CONF_DECISION_INPUT_TEMPLATE: "hello"},
         },
     )
     assert invalid["type"] is FlowResultType.FORM
@@ -313,7 +311,8 @@ async def test_decision_subentry_flow_validation_and_create(
             CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
             CONF_DECISION_TYPE: "noul",
             CONF_DECISION_INSTRUCTIONS: "Is a package present?",
-            CONF_DECISION_INPUT_TEMPLATE: "{{ states('sensor.porch') }}",
+            "triggers": {},
+            "payload": {CONF_DECISION_INPUT_TEMPLATE: "{{ states('sensor.porch') }}"},
         },
     )
     assert created["type"] is FlowResultType.CREATE_ENTRY
@@ -433,7 +432,8 @@ async def test_decision_subentry_flow_entity_wizard(
             CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
             CONF_DECISION_TYPE: "noul",
             CONF_DECISION_INSTRUCTIONS: "Is everything normal?",
-            CONF_DECISION_INPUT_TEMPLATE: "",
+            "triggers": {},
+            "payload": {CONF_DECISION_INPUT_TEMPLATE: ""},
         },
     )
     assert no_input["type"] is FlowResultType.FORM
@@ -446,8 +446,14 @@ async def test_decision_subentry_flow_entity_wizard(
             CONF_DECISION_MODEL: RECOMMENDED_DECISION_MODEL,
             CONF_DECISION_TYPE: "noul",
             CONF_DECISION_INSTRUCTIONS: "Is everything normal?",
-            CONF_DECISION_INPUT_TEMPLATE: "",
-            CONF_INPUT_ENTITIES: ["camera.front_porch", "light.porch"],
+            "triggers": {
+                CONF_WATCHED_ENTITIES: ["camera.front_porch"],
+                CONF_MIN_REFRESH_INTERVAL: 15,
+            },
+            "payload": {
+                CONF_DECISION_INPUT_TEMPLATE: "",
+                CONF_INPUT_ENTITIES: ["camera.front_porch", "light.porch"],
+            },
         },
     )
     assert step_camera["type"] is FlowResultType.FORM

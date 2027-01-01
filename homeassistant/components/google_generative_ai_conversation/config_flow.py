@@ -619,6 +619,10 @@ async def google_generative_ai_config_option_schema(
     return schema
 
 
+SECTION_PAYLOAD = "payload"
+SECTION_TRIGGERS = "triggers"
+
+
 class DecisionSubentryFlowHandler(ConfigSubentryFlow):
     """Flow for managing decision subentries."""
 
@@ -681,25 +685,30 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            decision_type = user_input[CONF_DECISION_TYPE]
-            input_template = (
-                user_input.get(CONF_DECISION_INPUT_TEMPLATE) or ""
-            ).strip()
+            flattened: dict[str, Any] = {
+                k: v
+                for k, v in user_input.items()
+                if k not in (SECTION_PAYLOAD, SECTION_TRIGGERS)
+            }
+            flattened.update(user_input.get(SECTION_TRIGGERS) or {})
+            flattened.update(user_input.get(SECTION_PAYLOAD) or {})
+
+            decision_type = flattened[CONF_DECISION_TYPE]
+            input_template = (flattened.get(CONF_DECISION_INPUT_TEMPLATE) or "").strip()
             selected_entities: list[str] = list(
-                user_input.get(CONF_INPUT_ENTITIES) or ()
+                flattened.get(CONF_INPUT_ENTITIES) or ()
             )
-            if decision_type in ("choice", "score") and not user_input.get(
+            if decision_type in ("choice", "score") and not flattened.get(
                 CONF_DECISION_CRITERIA
             ):
                 errors[CONF_DECISION_CRITERIA] = "criteria_required"
             elif not input_template and not selected_entities:
                 errors["base"] = "input_required"
             else:
-                data = dict(user_input)
                 if self._is_new:
-                    self._pending_title = data.pop(CONF_NAME)
+                    self._pending_title = flattened.pop(CONF_NAME)
                 if selected_entities:
-                    self._pending_data = data
+                    self._pending_data = flattened
                     self._selected_entities = selected_entities
                     self._configured_entities = []
                     self._existing_entity_configs = {
@@ -708,8 +717,8 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
                         if isinstance(item, Mapping)
                     }
                     return await self.async_step_configure_entities()
-                data[CONF_INPUT_ENTITIES] = []
-                return self._finish_flow(data)
+                flattened[CONF_INPUT_ENTITIES] = []
+                return self._finish_flow(flattened)
 
         schema: dict[Any, Any] = {}
         if self._is_new:
@@ -747,42 +756,56 @@ class DecisionSubentryFlowHandler(ConfigSubentryFlow):
                     default=options.get(CONF_DECISION_INSTRUCTIONS, ""),
                 ): TextSelector(TextSelectorConfig(multiline=True)),
                 probatio.Optional(
-                    CONF_DECISION_INPUT_TEMPLATE,
-                    default=options.get(CONF_DECISION_INPUT_TEMPLATE, ""),
-                ): TemplateSelector(),
-                probatio.Optional(
                     CONF_DECISION_CRITERIA,
                     description={
                         "suggested_value": options.get(CONF_DECISION_CRITERIA)
                     },
                 ): dict,
-                probatio.Optional(
-                    CONF_INPUT_ENTITIES,
-                    default=existing_entity_ids,
-                ): EntitySelector(EntitySelectorConfig(multiple=True)),
-                probatio.Optional(
-                    CONF_WATCHED_ENTITIES,
-                    default=options.get(CONF_WATCHED_ENTITIES, []),
-                ): EntitySelector(EntitySelectorConfig(multiple=True)),
-                probatio.Optional(
-                    CONF_MIN_REFRESH_INTERVAL,
-                    default=options.get(CONF_MIN_REFRESH_INTERVAL, 0),
-                ): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0,
-                        mode=NumberSelectorMode.BOX,
-                        unit_of_measurement="s",
-                    )
+                probatio.Required(SECTION_TRIGGERS): data_entry_flow.section(
+                    probatio.Schema(
+                        {
+                            probatio.Optional(
+                                CONF_WATCHED_ENTITIES,
+                                default=options.get(CONF_WATCHED_ENTITIES, []),
+                            ): EntitySelector(EntitySelectorConfig(multiple=True)),
+                            probatio.Optional(
+                                CONF_MIN_REFRESH_INTERVAL,
+                                default=options.get(CONF_MIN_REFRESH_INTERVAL, 0),
+                            ): NumberSelector(
+                                NumberSelectorConfig(
+                                    min=0,
+                                    mode=NumberSelectorMode.BOX,
+                                    unit_of_measurement="s",
+                                )
+                            ),
+                            probatio.Optional(  # pylint: disable=home-assistant-config-flow-polling-field
+                                CONF_REFRESH_INTERVAL,
+                                default=options.get(CONF_REFRESH_INTERVAL, 0),
+                            ): NumberSelector(
+                                NumberSelectorConfig(
+                                    min=0,
+                                    mode=NumberSelectorMode.BOX,
+                                    unit_of_measurement="s",
+                                )
+                            ),
+                        }
+                    ),
+                    {"collapsed": False},
                 ),
-                probatio.Optional(  # pylint: disable=home-assistant-config-flow-polling-field
-                    CONF_REFRESH_INTERVAL,
-                    default=options.get(CONF_REFRESH_INTERVAL, 0),
-                ): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0,
-                        mode=NumberSelectorMode.BOX,
-                        unit_of_measurement="s",
-                    )
+                probatio.Required(SECTION_PAYLOAD): data_entry_flow.section(
+                    probatio.Schema(
+                        {
+                            probatio.Optional(
+                                CONF_INPUT_ENTITIES,
+                                default=existing_entity_ids,
+                            ): EntitySelector(EntitySelectorConfig(multiple=True)),
+                            probatio.Optional(
+                                CONF_DECISION_INPUT_TEMPLATE,
+                                default=options.get(CONF_DECISION_INPUT_TEMPLATE, ""),
+                            ): TemplateSelector(),
+                        }
+                    ),
+                    {"collapsed": False},
                 ),
             }
         )
