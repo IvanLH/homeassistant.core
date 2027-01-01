@@ -1,9 +1,9 @@
 """Run declarative JSON E2E scenarios for Google Gemini Interactions API in-process.
 
 Usage:
-    GEMINI_API_KEY=... uv run --no-sync python3 -m script.gemini_interactions_e2e
-    GEMINI_API_KEY=... uv run --no-sync python3 -m script.gemini_interactions_e2e --scenario conversation_basic
-    uv run --no-sync python3 -m script.gemini_interactions_e2e --list
+    GEMINI_API_KEY=... uv run --no-sync python3 tests/components/google_generative_ai_conversation/e2e/gemini_interactions_e2e.py
+    GEMINI_API_KEY=... uv run --no-sync python3 tests/components/google_generative_ai_conversation/e2e/gemini_interactions_e2e.py --scenario conversation_basic
+    uv run --no-sync python3 tests/components/google_generative_ai_conversation/e2e/gemini_interactions_e2e.py --list
 """
 
 import argparse
@@ -23,7 +23,7 @@ import probatio
 
 from homeassistant import auth, bootstrap, config_entries, loader
 from homeassistant.components import ai_task, conversation, stt, tts
-from homeassistant.components.google_generative_ai_conversation.const import (
+from homeassistant.components.google_generative_ai_conversation.const import (  # pylint: disable=home-assistant-component-root-import
     CONF_CHAT_MODEL,
     CONF_RECOMMENDED,
     CONF_USE_GOOGLE_SEARCH_TOOL,
@@ -186,8 +186,8 @@ def _check_history_expectations(
     expected_history: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Assert the ordered Interaction steps derived from the saved ChatLog."""
-    from homeassistant.components.conversation.chat_log import DATA_CHAT_LOGS  # noqa: PLC0415
-    from homeassistant.components.google_generative_ai_conversation.interactions import (  # noqa: PLC0415
+    from homeassistant.components.conversation.chat_log import DATA_CHAT_LOGS  # noqa: PLC0415 # pylint: disable=home-assistant-component-root-import
+    from homeassistant.components.google_generative_ai_conversation.interactions import (  # noqa: PLC0415 # pylint: disable=home-assistant-component-root-import
         convert_chat_log_to_interactions_steps,
     )
 
@@ -501,7 +501,7 @@ async def _run_ai_task_image(
         chat_log.async_add_user_content(
             conversation.UserContent(content=scenario["prompt"])
         )
-        result = await entity._async_generate_image(  # noqa: SLF001
+        result = await entity._async_generate_image(
             ai_task.GenImageTask(
                 name=scenario["name"],
                 instructions=scenario["prompt"],
@@ -617,16 +617,15 @@ async def _async_main(args: argparse.Namespace) -> int:
     if args.list:
         for scenario in scenarios:
             tag = "default" if scenario.get("default", True) else "opt-in"
-            print(
-                f"{scenario['name']} [{scenario['mode']}, {tag}] - {scenario.get('description', '')}"
+            sys.stdout.write(
+                f"{scenario['name']} [{scenario['mode']}, {tag}] - {scenario.get('description', '')}\n"
             )
         return 0
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        print(
-            "GEMINI_API_KEY is not set. Export it in your environment to run live scenarios.",
-            file=sys.stderr,
+        sys.stderr.write(
+            "GEMINI_API_KEY is not set. Export it in your environment to run live scenarios.\n"
         )
         return 2
 
@@ -661,11 +660,13 @@ async def _async_main(args: argparse.Namespace) -> int:
             )
 
     if args.json:
-        print(json.dumps([asdict(r) for r in results], indent=2))
+        sys.stdout.write(json.dumps([asdict(r) for r in results], indent=2) + "\n")
     else:
         for res in results:
             status = "PASS" if res.passed else "FAIL"
-            print(f"[{status}] {res.name} ({res.duration_s:.2f}s): {res.detail}")
+            sys.stdout.write(
+                f"[{status}] {res.name} ({res.duration_s:.2f}s): {res.detail}\n"
+            )
 
     return 0 if all(r.passed for r in results) else 1
 
